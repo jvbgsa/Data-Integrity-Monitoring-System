@@ -1,0 +1,282 @@
+/** Monitor Lizard 0.3: control workbook and owner review. Source data is never written. */
+var MLSetup = (function () {
+  'use strict';
+  var MARKER = 'MONITOR LIZARD CONTROL v3', HEADER_ROW = 4, DATA_ROW = 5;
+  var CONTROL_KEY = 'monitorLizard.v3.control', MAX_CONTROL_ROWS = 10000, HISTORY_LIMIT = 1000;
+  var HEADERS = {
+    'ML Settings': ['Setting', 'Value', 'Guidance'],
+    'ML Assets': ['Enabled', 'Asset ID', 'Spreadsheet ID', 'Data tab', 'Header row', 'First data row', 'Owner email', 'Alert recipients', 'Max rows', 'Max columns', 'Max cells', 'Successful refresh cell', 'Max refresh age hours', 'Refresh timestamp format'],
+    'ML Review': ['Asset ID', 'Revision', 'Column', 'Header', 'Observed types', 'Blank %', 'Error count', 'Formula %', 'Confidence', 'Suggested type', 'Approved types', 'Allow blank', 'Unique', 'Permitted markers', 'Approve'],
+    'ML Status': ['Asset ID', 'Checked at', 'Status', 'Complete', 'Rows', 'Columns', 'Issue codes', 'Last success', 'Message'],
+    'ML History': ['Time', 'Asset ID', 'Status', 'Issue codes', 'Rows', 'Columns', 'Revision'],
+    'ML Store': ['Key', 'Revision', 'Part', 'Parts', 'Payload']
+  };
+  var TYPES = ['any', 'text', 'email', 'url', 'dateText', 'numericText', 'integer', 'number', 'boolean', 'date'];
+  var SETTINGS = ['emailEnabled', 'defaultRecipients', 'pollMinutes', 'remindHours', 'confirmScans', 'editTriggersEnabled'];
+
+  function fail(code) { var e = new Error('Monitor Lizard setup: ' + code); e.mlCode = code; throw e; }
+  function empty(value) { return value === '' || value === null || value === undefined || (typeof value === 'string' && value.trim() === ''); }
+  function str(value) { return empty(value) ? '' : String(value).trim(); }
+  function safe(value) {
+    if (value === undefined || value === null) return '';
+    return typeof value === 'string' && /^[=+@-]/.test(value) ? "'" + value : value;
+  }
+  function sameText(value, expected) { return value === expected || (/^[=+@-]/.test(expected) && value === "'" + expected); }
+  function bool(value, fallback) {
+    if (empty(value) && fallback !== undefined) return fallback;
+    if (value === true || value === 'TRUE') return true;
+    if (value === false || value === 'FALSE') return false;
+    fail('BOOLEAN_REQUIRED');
+  }
+  function num(value, fallback, min, max, whole) {
+    if (empty(value)) value = fallback;
+    if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+(?:\.\d+)?$/.test(value.trim()))) fail('NUMBER_REQUIRED');
+    var n = Number(value);
+    if (!Number.isFinite(n) || n < min || n > max || (whole && !Number.isInteger(n))) fail('NUMBER_OUT_OF_RANGE');
+    return n;
+  }
+  function address(value) {
+    var s = str(value);
+    if (s.length > 254 || !/^[A-Za-z0-9.!#$%&'*+\/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$/.test(s) || /\s/.test(s)) fail('EMAIL_REQUIRED');
+    return s;
+  }
+  function addresses(value) {
+    if (empty(value)) return [];
+    var result = str(value).split(/[,;\n]/).map(address);
+    if (result.length > 25) fail('TOO_MANY_RECIPIENTS');
+    return result.filter(function (s, i) { return result.indexOf(s) === i; });
+  }
+  function spreadsheetId(value) {
+    var s = str(value), match = s.match(/^https:\/\/docs\.google\.com\/spreadsheets\/d\/([A-Za-z0-9_-]+)(?:\/|$)/);
+    if (match) s = match[1];
+    if (!/^[A-Za-z0-9_-]{20,200}$/.test(s) || /CHANGE_ME|REPLACE|EXAMPLE_ID/.test(s)) fail('SPREADSHEET_ID_REQUIRED');
+    return s;
+  }
+  function controlId() {
+    var configured = typeof MONITOR_LIZARD_BOOTSTRAP !== 'undefined' && MONITOR_LIZARD_BOOTSTRAP && MONITOR_LIZARD_BOOTSTRAP.controlSpreadsheetId;
+    if (!empty(configured) && configured !== 'CHANGE_ME') return spreadsheetId(configured);
+    var stored = PropertiesService.getScriptProperties().getProperty(CONTROL_KEY);
+    if (!stored) fail('CONTROL_WORKBOOK_REQUIRED');
+    return spreadsheetId(stored);
+  }
+  function book() {
+    try { return SpreadsheetApp.openById(controlId()); }
+    catch (e) { fail(e.mlCode || 'CONTROL_WORKBOOK_UNAVAILABLE'); }
+  }
+  function extend(sheet, rows, cols) {
+    if (rows > MAX_CONTROL_ROWS + DATA_ROW) fail('CONTROL_ROW_LIMIT');
+    if (sheet.getMaxRows() < rows) sheet.insertRowsAfter(sheet.getMaxRows(), rows - sheet.getMaxRows());
+    if (sheet.getMaxColumns() < cols) sheet.insertColumnsAfter(sheet.getMaxColumns(), cols - sheet.getMaxColumns());
+  }
+  function owned(name, workbook) {
+    var sheet = (workbook || book()).getSheetByName(name), headings = HEADERS[name];
+    if (!sheet || !headings || sheet.getRange('A1').getValue() !== MARKER) fail('CONTROL_TAB_UNAVAILABLE');
+    var actual = sheet.getRange(HEADER_ROW, 1, 1, headings.length).getValues()[0];
+    if (actual.some(function (v, i) { return v !== headings[i]; })) fail('CONTROL_HEADINGS_CHANGED');
+    return sheet;
+  }
+  function rows(sheet, width, rejectFormulas) {
+    var count = Math.max(0, sheet.getLastRow() - DATA_ROW + 1);
+    if (count > MAX_CONTROL_ROWS) fail('CONTROL_ROW_LIMIT');
+    if (!count) return [];
+    var range = sheet.getRange(DATA_ROW, 1, count, width);
+    if (rejectFormulas && range.getFormulas().some(function (row) { return row.some(Boolean); })) fail('CONTROL_FORMULA_NOT_ALLOWED');
+    return range.getValues().filter(function (row) { return row.some(function (v) { return !empty(v); }); });
+  }
+  function writeRows(sheet, values, width) {
+    extend(sheet, DATA_ROW + Math.max(1, values.length), width);
+    var previous = Math.max(0, sheet.getLastRow() - DATA_ROW + 1);
+    if (previous) sheet.getRange(DATA_ROW, 1, previous, width).clearContent();
+    if (!values.length) return;
+    var range = sheet.getRange(DATA_ROW, 1, values.length, width);
+    range.setNumberFormat('@');
+    range.setValues(values.map(function (row) { return row.map(safe); }));
+  }
+  function format(sheet, name) {
+    var headings = HEADERS[name];
+    extend(sheet, 100, headings.length);
+    sheet.getRange('A1').setValue(MARKER);
+    sheet.getRange('A2').setValue({
+      'ML Settings': 'Start with email disabled. Discover columns, review intended types, approve baselines, then enable the schedule.',
+      'ML Assets': 'One data table per asset. Source workbook must differ from this control workbook. Rows grow automatically; limits stop incomplete scans being marked healthy.',
+      'ML Review': 'Owner review: edit Approved types, Allow blank, Unique and Permitted markers; check Approve for every column. Use | between types or markers. Discovery replaces this asset\'s draft review.',
+      'ML Status': 'Latest recorded scan per asset. A timestamped result is not proof the schedule is currently running. Show status also checks schedule health.',
+      'ML History': 'Most recent 1,000 aggregate monitoring events. No source row samples are stored.',
+      'ML Store': 'Internal versioned aggregate profiles and approved contracts. Do not edit these rows.'
+    }[name]);
+    sheet.getRange(HEADER_ROW, 1, 1, headings.length).setValues([headings]).setBackground('#173b35').setFontColor('#ffffff').setFontWeight('bold');
+    sheet.getRange(DATA_ROW, 1, sheet.getMaxRows() - DATA_ROW + 1, headings.length).setNumberFormat('@');
+    sheet.setFrozenRows(HEADER_ROW);
+    sheet.setColumnWidths(1, headings.length, 145);
+    sheet.setColumnWidth(1, 180);
+    if (name === 'ML Review') {
+      sheet.setColumnWidth(4, 230); sheet.setColumnWidth(5, 300); sheet.setColumnWidth(14, 220);
+    }
+  }
+  function create(id) {
+    var resolved = id ? spreadsheetId(id) : controlId(), workbook;
+    try { workbook = SpreadsheetApp.openById(resolved); } catch (e) { fail('CONTROL_WORKBOOK_UNAVAILABLE'); }
+    Object.keys(HEADERS).forEach(function (name) {
+      var existing = workbook.getSheetByName(name);
+      if (existing && existing.getRange('A1').getValue() !== MARKER) fail('CONTROL_TAB_NAME_CONFLICT');
+      if (existing) owned(name, workbook);
+    });
+    var created = [];
+    Object.keys(HEADERS).forEach(function (name) {
+      if (workbook.getSheetByName(name)) return;
+      var sheet = workbook.insertSheet(name); format(sheet, name); created.push(name);
+      if (name === 'ML Settings') {
+        writeRows(sheet, [
+          ['emailEnabled', false, 'Set TRUE after discovery and baseline approval. Setup and discovery never send mail.'],
+          ['defaultRecipients', '', 'Comma-separated developer addresses; an asset can override these.'],
+          ['pollMinutes', 60, 'Full scans run even without edits. Minimum 5; benchmark before tightening.'],
+          ['remindHours', 24, 'Hours before another reminder for the same unresolved incident.'],
+          ['confirmScans', 2, 'Consecutive matching anomaly scans before an alert. UNKNOWN and schema changes may require immediate attention.'],
+          ['editTriggersEnabled', true, 'TRUE adds one edit trigger per source spreadsheet; requires editor access. FALSE keeps scheduled polling only.']
+        ], HEADERS[name].length);
+        sheet.getRange(DATA_ROW, 2, 1, 1).insertCheckboxes().setValue(false);
+        sheet.getRange(DATA_ROW + 5, 2, 1, 1).insertCheckboxes().setValue(true);
+        sheet.setColumnWidth(3, 650);
+      }
+      if (name === 'ML Assets') {
+        writeRows(sheet, [[false, 'contracts', '', 'CHANGE_ME', 1, 2, '', '', 100000, 300, 1500000, '', '', '']], HEADERS[name].length);
+        sheet.getRange(DATA_ROW, 1, 96, 1).insertCheckboxes();
+        sheet.setColumnWidth(3, 300); sheet.setColumnWidth(4, 250);
+      }
+    });
+    PropertiesService.getScriptProperties().setProperty(CONTROL_KEY, resolved);
+    return { createdTabs: created, controlSpreadsheetId: resolved };
+  }
+  function settings() {
+    var source = rows(owned('ML Settings'), HEADERS['ML Settings'].length, true), values = Object.create(null);
+    source.forEach(function (row) {
+      var key = str(row[0]);
+      if (SETTINGS.indexOf(key) < 0 || Object.prototype.hasOwnProperty.call(values, key)) fail('SETTINGS_KEYS_CHANGED');
+      values[key] = row[1];
+    });
+    if (SETTINGS.some(function (key) { return !Object.prototype.hasOwnProperty.call(values, key); })) fail('SETTINGS_KEYS_CHANGED');
+    return {
+      emailEnabled: bool(values.emailEnabled), defaultRecipients: addresses(values.defaultRecipients),
+      pollMinutes: num(values.pollMinutes, 60, 5, 1440, true),
+      remindHours: num(values.remindHours, 24, 1, 720, false),
+      confirmScans: num(values.confirmScans, 2, 1, 5, true), editTriggersEnabled: bool(values.editTriggersEnabled)
+    };
+  }
+  function assets() {
+    var config = settings(), workbook = book(), seen = Object.create(null), result = [];
+    rows(owned('ML Assets', workbook), HEADERS['ML Assets'].length, true).forEach(function (r) {
+      if (!bool(r[0], false)) return;
+      var id = str(r[1]);
+      if (!/^[A-Za-z0-9_.-]{1,60}$/.test(id) || id === '__monitor__' || seen[id]) fail('ASSET_ID_INVALID_OR_DUPLICATE');
+      seen[id] = true;
+      var sourceId = spreadsheetId(r[2]), name = str(r[3]);
+      if (sourceId === workbook.getId()) fail('CONTROL_CANNOT_BE_SOURCE');
+      if (!name || name === 'CHANGE_ME' || name.length > 100) fail('DATA_TAB_REQUIRED');
+      var header = num(r[4], 1, 1, 1000000, true), first = num(r[5], header + 1, header + 1, 1000001, true);
+      var a = {
+        id: id, spreadsheetId: sourceId, sheet: name, headerRow: header, dataRow: first,
+        ownerEmail: address(r[6]), recipients: empty(r[7]) ? config.defaultRecipients.slice() : addresses(r[7]),
+        maxRows: num(r[8], 100000, 1, 1000000, true), maxColumns: num(r[9], 300, 1, 18278, true),
+        maxCells: num(r[10], 1500000, 1, 10000000, true)
+      };
+      if (!empty(r[11]) || !empty(r[12]) || !empty(r[13])) {
+        a.refreshCell = str(r[11]).toUpperCase();
+        if (!/^[A-Z]{1,3}[1-9][0-9]*$/.test(a.refreshCell)) fail('REFRESH_CELL_REQUIRED');
+        a.refreshMaxHours = num(r[12], undefined, 0.01, 8760, false);
+        a.refreshFormat = str(r[13]);
+        if (['date', 'iso', 'epochMs'].indexOf(a.refreshFormat) < 0) fail('REFRESH_FORMAT_REQUIRED');
+      }
+      result.push(a);
+    });
+    return result;
+  }
+  function checkProfile(profile) {
+    if (!profile || !Array.isArray(profile.headers) || !Array.isArray(profile.columns) || profile.headers.length !== profile.columns.length ||
+        profile.columnCount !== profile.headers.length || !Number.isInteger(profile.rowCount) || profile.rowCount < 0) fail('INVALID_REVIEW_PROFILE');
+    profile.columns.forEach(function (c, i) {
+      if (!c || c.index !== i + 1 || c.header !== profile.headers[i] || !c.counts || typeof c.header !== 'string') fail('INVALID_REVIEW_PROFILE');
+    });
+  }
+  function writeReview(asset, profile, revision) {
+    checkProfile(profile);
+    if (!asset || !/^[A-Za-z0-9_.-]{1,60}$/.test(asset.id) || !str(revision)) fail('INVALID_REVIEW_REVISION');
+    var sheet = owned('ML Review'), keep = rows(sheet, HEADERS['ML Review'].length, true).filter(function (r) { return r[0] !== asset.id; });
+    var next = profile.columns.map(function (c) {
+      var observed = Object.keys(c.counts).filter(function (type) { return c.counts[type] > 0; }).map(function (type) { return type + ': ' + c.counts[type]; }).join('; ');
+      var proposed = TYPES.indexOf(c.suggestedType) >= 0 ? c.suggestedType : '';
+      return [asset.id, String(revision), c.index, c.header, observed, profile.rowCount ? c.counts.blank / profile.rowCount : 0,
+        c.counts.error || 0, profile.rowCount ? c.formulaCount / profile.rowCount : 0, c.confidence, c.suggestedType,
+        proposed, c.counts.blank > 0, false, '', false];
+    });
+    writeRows(sheet, keep.concat(next), HEADERS['ML Review'].length);
+    var count = keep.length + next.length;
+    if (count) {
+      [12, 13, 15].forEach(function (col) { sheet.getRange(DATA_ROW, col, count, 1).insertCheckboxes(); });
+      // insertCheckboxes can reset pre-existing values, so restore the exact saved drafts.
+      var values = keep.concat(next);
+      [12, 13, 15].forEach(function (col) { sheet.getRange(DATA_ROW, col, count, 1).setValues(values.map(function (r) { return [r[col - 1]]; })); });
+      sheet.getRange(DATA_ROW, 6, count, 1).setNumberFormat('0.0%');
+      sheet.getRange(DATA_ROW, 8, count, 1).setNumberFormat('0.0%');
+    }
+    return { assetId: asset.id, revision: String(revision), columns: next.length };
+  }
+  function readApproval(assetId, revision, profile) {
+    checkProfile(profile);
+    var review = rows(owned('ML Review'), HEADERS['ML Review'].length, true).filter(function (r) { return r[0] === assetId; });
+    if (review.length !== profile.columns.length) fail('REVIEW_COLUMNS_INCOMPLETE');
+    var byIndex = Object.create(null);
+    review.forEach(function (r) {
+      var index = num(r[2], undefined, 1, profile.columnCount, true);
+      if (byIndex[index] || r[1] !== String(revision) || !sameText(r[3], profile.headers[index - 1])) fail('REVIEW_REVISION_OR_SCHEMA_CHANGED');
+      if (bool(r[14]) !== true) fail('REVIEW_NOT_APPROVED');
+      var types = str(r[10]).split('|').map(function (s) { return s.trim(); });
+      if (!types.length || types.some(function (type) { return TYPES.indexOf(type) < 0; }) || new Set(types).size !== types.length || (types.indexOf('any') >= 0 && types.length > 1)) fail('INTENDED_TYPE_REQUIRED');
+      var markerText = empty(r[13]) ? '' : String(r[13]);
+      var markers = markerText ? markerText.split('|').map(function (s) { return s.trim(); }) : [];
+      if (markers.length > 50 || markers.some(function (m) { return !m || m.length > 254; })) fail('INVALID_PERMITTED_MARKERS');
+      byIndex[index] = { index: index, header: profile.headers[index - 1], types: types, allowBlank: bool(r[11]), unique: bool(r[12]), markers: markers };
+    });
+    return profile.columns.map(function (c) { if (!byIndex[c.index]) fail('REVIEW_COLUMNS_INCOMPLETE'); return byIndex[c.index]; });
+  }
+  function time(value) {
+    if (empty(value)) return '';
+    if (value instanceof Date && Number.isFinite(value.getTime())) return value.toISOString();
+    if (typeof value === 'number' && Number.isFinite(value)) return new Date(value).toISOString();
+    return /^\d{4}-\d{2}-\d{2}T/.test(str(value)) ? str(value).slice(0, 40) : '';
+  }
+  function codes(record) {
+    var entries = record.issueCodes || record.issues || [];
+    if (typeof entries === 'string') entries = entries.split(/[|, ]+/);
+    return entries.map(function (v) { return typeof v === 'string' ? v : v && v.code; }).filter(function (v) { return /^[A-Z][A-Z0-9_]{0,80}$/.test(v || ''); }).filter(function (v, i, all) { return all.indexOf(v) === i; }).slice(0, 100).join(' | ');
+  }
+  function statusValue(record) { return ['HEALTHY', 'WARNING', 'CRITICAL', 'UNKNOWN', 'PENDING', 'DISABLED'].indexOf(record.status) >= 0 ? record.status : 'UNKNOWN'; }
+  function count(value) { return Number.isInteger(value) && value >= 0 ? value : ''; }
+  function writeStatus(assetId, record) {
+    if (!/^[A-Za-z0-9_.-]{1,60}$/.test(assetId) || !record) fail('INVALID_STATUS_RECORD');
+    var sheet = owned('ML Status'), entries = rows(sheet, HEADERS['ML Status'].length, false), matched = false;
+    var note = str(record.message || record.code || '');
+    if (!/^[A-Z0-9_ :.-]{0,160}$/.test(note)) note = '';
+    var value = [assetId, time(record.checkedAt || record.at), statusValue(record), record.complete === true,
+      count(record.rows === undefined ? record.rowCount : record.rows), count(record.columns === undefined ? record.columnCount : record.columns),
+      codes(record), time(record.lastSuccess), note];
+    entries = entries.map(function (r) { if (r[0] !== assetId) return r; matched = true; return value; });
+    if (!matched) entries.push(value);
+    writeRows(sheet, entries, HEADERS['ML Status'].length);
+  }
+  function appendHistory(record) {
+    if (!record) fail('INVALID_HISTORY_RECORD');
+    var id = str(record.assetId || record.asset || record.id);
+    if (!/^[A-Za-z0-9_.-]{1,60}$/.test(id)) fail('INVALID_HISTORY_RECORD');
+    var sheet = owned('ML History'), entries = rows(sheet, HEADERS['ML History'].length, false);
+    var revision = str(record.revision);
+    if (!/^[A-Za-z0-9_.:-]{0,120}$/.test(revision)) revision = '';
+    entries.push([time(record.checkedAt || record.at || record.time || Date.now()), id, statusValue(record), codes(record),
+      count(record.rows === undefined ? record.rowCount : record.rows), count(record.columns === undefined ? record.columnCount : record.columns), revision]);
+    writeRows(sheet, entries.slice(-HISTORY_LIMIT), HEADERS['ML History'].length);
+  }
+  return {
+    create: create, book: book, settings: settings, assets: assets, writeReview: writeReview, readApproval: readApproval,
+    writeStatus: writeStatus, appendHistory: appendHistory,
+    constants: { marker: MARKER, headerRow: HEADER_ROW, dataRow: DATA_ROW, headers: HEADERS, types: TYPES, historyLimit: HISTORY_LIMIT }
+  };
+}());
