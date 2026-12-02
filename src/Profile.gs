@@ -1,5 +1,9 @@
-/** Whole-table profiling. Never returns record values or formula definitions. */
-var MonitorScanProfile = (function () {
+/**
+ * Builds aggregate column profiles and compares them with owner-approved rules.
+ * Every included cell is inspected; returned summaries contain counts, numeric
+ * statistics and formula hashes rather than source records or formula text.
+ */
+var DIMSProfile = (function () {
   'use strict';
   var TYPES = ['text','email','url','dateText','numericText','integer','number','boolean','date'];
   var CATEGORIES = ['blank','error'].concat(TYPES);
@@ -9,7 +13,7 @@ var MonitorScanProfile = (function () {
     numericMeanChangeFraction:0.50, numericMeanChangeAbsolute:1 };
   var COMPARABLE_POPULATION_FRACTION = 0.20;
 
-  function fail(code) { var e=new Error('MonitorScan: '+code); e.mlCode=code; throw e; }
+  function fail(code) { var e=new Error('Data Integrity Monitoring System: '+code); e.dimsCode=code; throw e; }
   function blank(v) { return v===null || v===undefined || (typeof v==='string' && v.trim()===''); }
   function date(v) { return Object.prototype.toString.call(v)==='[object Date]' && Number.isFinite(v.getTime()); }
   function hash(v) {
@@ -34,6 +38,7 @@ var MonitorScanProfile = (function () {
     }
     return true;
   }
+  /** Assigns one category per value so blank, error and type rates remain comparable. */
   function classify(v) {
     if(blank(v)) return 'blank';
     if(typeof v==='string') {
@@ -48,11 +53,12 @@ var MonitorScanProfile = (function () {
     if(typeof v==='number' && Number.isFinite(v)) return Number.isInteger(v)?'integer':'number';
     if(typeof v==='boolean') return 'boolean';
     if(date(v)) return 'date';
-    fail('ML_PROFILE_UNSUPPORTED_VALUE');
+    fail('DIMS_PROFILE_UNSUPPORTED_VALUE');
   }
+  /** Validates reviewed rules; a moved header cannot inherit a different field's policy. */
   function ruleList(rules,headers,allowSchemaDrift) {
     if(rules===undefined) return null;
-    if(!Array.isArray(rules) || !rules.length || (!allowSchemaDrift && rules.length!==headers.length)) fail('ML_PROFILE_INVALID_RULES');
+    if(!Array.isArray(rules) || !rules.length || (!allowSchemaDrift && rules.length!==headers.length)) fail('DIMS_PROFILE_INVALID_RULES');
     return rules.map(function(r,i){
       if(!r || r.index!==i+1 || typeof r.header!=='string' || (!allowSchemaDrift && r.header!==headers[i]) ||
           !Array.isArray(r.types) || !r.types.length ||
@@ -60,14 +66,15 @@ var MonitorScanProfile = (function () {
           new Set(r.types).size!==r.types.length ||
           typeof r.allowBlank!=='boolean' || typeof r.unique!=='boolean' ||
           !Array.isArray(r.markers) || Array.from(r.markers).some(function(m){return typeof m!=='string' || blank(m);}) ||
-          new Set(r.markers).size!==r.markers.length) fail('ML_PROFILE_INVALID_RULES');
+          new Set(r.markers).size!==r.markers.length) fail('DIMS_PROFILE_INVALID_RULES');
       if(r.emailAnnotations!==undefined && (!Array.isArray(r.emailAnnotations) || !r.emailAnnotations.length ||
           r.emailAnnotations.length>10 || r.types.indexOf('email')<0 ||
           Array.from(r.emailAnnotations).some(function(s){return typeof s!=='string' || !s.trim() || s!==s.trim() || s.length>64;}) ||
-          new Set(r.emailAnnotations).size!==r.emailAnnotations.length)) fail('ML_PROFILE_INVALID_EMAIL_SUFFIX');
+          new Set(r.emailAnnotations).size!==r.emailAnnotations.length)) fail('DIMS_PROFILE_INVALID_EMAIL_SUFFIX');
       return allowSchemaDrift && r.header!==headers[i]?null:r;
     });
   }
+  /** Applies exact placeholders and optional email suffixes without rewriting the source. */
   function accepts(rule,type,value) {
     if(type==='error') return false;
     if(type==='blank') return rule.allowBlank;
@@ -89,19 +96,23 @@ var MonitorScanProfile = (function () {
     return { type:!present.length?'unresolved':present.length===1?present[0]:'mixed',
       confidence:!present.length?'none':present.length>1 || counts.error>0?'low':total>=20?'high':total>=3?'medium':'low' };
   }
+  /**
+   * Profiles the complete read frame. Formula-bearing rows remain included even
+   * when their evaluated values are blank; incomplete frames fail validation.
+   */
   function profile(frame,rules) {
     if(!frame || frame.complete!==true || !Array.isArray(frame.headers) || !frame.headers.length ||
         frame.headers.some(function(h){return typeof h!=='string';}) ||
         !Array.isArray(frame.rows) || !Array.isArray(frame.formulas) || frame.formulas.length!==frame.rows.length)
-      fail('ML_PROFILE_INCOMPLETE_FRAME');
+      fail('DIMS_PROFILE_INCOMPLETE_FRAME');
     var width=frame.headers.length;
-    for(var h=0;h<width;h++) if(!(h in frame.headers)) fail('ML_PROFILE_INCOMPLETE_FRAME');
+    for(var h=0;h<width;h++) if(!(h in frame.headers)) fail('DIMS_PROFILE_INCOMPLETE_FRAME');
     for(var r=0;r<frame.rows.length;r++) {
       if(!Array.isArray(frame.rows[r]) || frame.rows[r].length!==width ||
-          !Array.isArray(frame.formulas[r]) || frame.formulas[r].length!==width) fail('ML_PROFILE_INVALID_SHAPE');
+          !Array.isArray(frame.formulas[r]) || frame.formulas[r].length!==width) fail('DIMS_PROFILE_INVALID_SHAPE');
       for(var c=0;c<width;c++) {
         if(!(c in frame.rows[r]) || !(c in frame.formulas[r]) || typeof frame.formulas[r][c]!=='string' ||
-            (frame.formulas[r][c]!=='' && frame.formulas[r][c].trim().charAt(0)!=='=')) fail('ML_PROFILE_INVALID_SHAPE');
+            (frame.formulas[r][c]!=='' && frame.formulas[r][c].trim().charAt(0)!=='=')) fail('DIMS_PROFILE_INVALID_SHAPE');
       }
     }
     var approved=ruleList(rules,frame.headers,true), formulaHashes=new Map();
@@ -161,11 +172,12 @@ var MonitorScanProfile = (function () {
     return Array.isArray(values) && values.length<=MAX_PATTERNS &&
       Array.from(values).every(function(v){return typeof v==='string' && /^[a-f0-9]{64}$/.test(v);}) && new Set(values).size===values.length;
   }
+  /** Rejects malformed or partial stored summaries before they can produce a healthy result. */
   function validateProfile(p) {
     if(!p || p.version!==1 || !Number.isInteger(p.rowCount) || p.rowCount<0 || !Number.isInteger(p.columnCount) || p.columnCount<1 ||
         !Array.isArray(p.headers) || p.headers.length!==p.columnCount || p.headers.some(function(h){return typeof h!=='string';}) ||
-        !Array.isArray(p.columns) || p.columns.length!==p.columnCount) fail('ML_PROFILE_INVALID_SUMMARY');
-    for(var c=0;c<p.columnCount;c++) if(!(c in p.columns) || !(c in p.headers) || typeof p.headers[c]!=='string') fail('ML_PROFILE_INVALID_SUMMARY');
+        !Array.isArray(p.columns) || p.columns.length!==p.columnCount) fail('DIMS_PROFILE_INVALID_SUMMARY');
+    for(var c=0;c<p.columnCount;c++) if(!(c in p.columns) || !(c in p.headers) || typeof p.headers[c]!=='string') fail('DIMS_PROFILE_INVALID_SUMMARY');
     p.columns.forEach(function(col,i){
       if(!col || col.index!==i+1 || col.header!==p.headers[i] || !col.counts ||
           CATEGORIES.some(function(k){return !Number.isInteger(col.counts[k]) || col.counts[k]<0;}) ||
@@ -177,34 +189,40 @@ var MonitorScanProfile = (function () {
           !Number.isInteger(col.invalidCount) || col.invalidCount<0 || col.invalidCount>p.rowCount ||
           !Number.isInteger(col.distinctCount) || col.distinctCount<0 ||
           !Number.isInteger(col.duplicateCount) || col.duplicateCount<0 ||
-          col.distinctCount+col.duplicateCount!==p.rowCount-col.counts.blank) fail('ML_PROFILE_INVALID_SUMMARY');
+          col.distinctCount+col.duplicateCount!==p.rowCount-col.counts.blank) fail('DIMS_PROFILE_INVALID_SUMMARY');
       if(col.numeric!==undefined) {
         var n=col.numeric;
-        if(!n || !Number.isInteger(n.count) || n.count!==col.counts.integer+col.counts.number) fail('ML_PROFILE_INVALID_SUMMARY');
+        if(!n || !Number.isInteger(n.count) || n.count!==col.counts.integer+col.counts.number) fail('DIMS_PROFILE_INVALID_SUMMARY');
         if(n.count===0) {
-          if(n.min!==null || n.max!==null || n.mean!==null) fail('ML_PROFILE_INVALID_SUMMARY');
+          if(n.min!==null || n.max!==null || n.mean!==null) fail('DIMS_PROFILE_INVALID_SUMMARY');
         } else {
           var tolerance=Math.max(1,Math.abs(n.min),Math.abs(n.max))*Number.EPSILON*8;
           if(!Number.isFinite(n.min) || !Number.isFinite(n.max) || !Number.isFinite(n.mean) || n.min>n.max ||
-              n.mean<n.min-tolerance || n.mean>n.max+tolerance) fail('ML_PROFILE_INVALID_SUMMARY');
+              n.mean<n.min-tolerance || n.mean>n.max+tolerance) fail('DIMS_PROFILE_INVALID_SUMMARY');
         }
       }
     });
-    if(p.leadingFormulaPatterns!==undefined && !validHashes(p.leadingFormulaPatterns)) fail('ML_PROFILE_INVALID_SUMMARY');
-    if(p.leadingFormulaOverflow!==undefined && typeof p.leadingFormulaOverflow!=='boolean') fail('ML_PROFILE_INVALID_SUMMARY');
+    if(p.leadingFormulaPatterns!==undefined && !validHashes(p.leadingFormulaPatterns)) fail('DIMS_PROFILE_INVALID_SUMMARY');
+    if(p.leadingFormulaOverflow!==undefined && typeof p.leadingFormulaOverflow!=='boolean') fail('DIMS_PROFILE_INVALID_SUMMARY');
   }
   function sameSet(a,b) { return a.length===b.length && a.slice().sort().join('|')===b.slice().sort().join('|'); }
+  /** Validates comparison thresholds while preserving meaningful zero-valued overrides. */
   function optionsWithDefaults(options) {
-    if(options!==undefined && (!options || typeof options!=='object' || Array.isArray(options))) fail('ML_PROFILE_INVALID_OPTIONS');
+    if(options!==undefined && (!options || typeof options!=='object' || Array.isArray(options))) fail('DIMS_PROFILE_INVALID_OPTIONS');
     var result={};
     Object.keys(DEFAULTS).forEach(function(key){
       var v=options && options[key]!==undefined?options[key]:DEFAULTS[key];
       var numericThreshold=key==='numericMeanChangeFraction' || key==='numericMeanChangeAbsolute';
-      if(!Number.isFinite(v) || v<0 || (key==='minChangedCells'?!Number.isInteger(v):!numericThreshold && v>1)) fail('ML_PROFILE_INVALID_OPTIONS');
+      if(!Number.isFinite(v) || v<0 || (key==='minChangedCells'?!Number.isInteger(v):!numericThreshold && v>1)) fail('DIMS_PROFILE_INVALID_OPTIONS');
       result[key]=v;
     });
     return result;
   }
+  /**
+   * Checks schema, column contracts and aggregate drift against a saved baseline.
+   * Unknown coverage takes precedence over other severities; a successful scan
+   * does not approve a replacement baseline or change the owner's expectations.
+   */
   function compare(baseline,current,options) {
     var issues=[];
     function add(code,severity,column,expected,actual,count) {
@@ -290,7 +308,7 @@ var MonitorScanProfile = (function () {
         }
       });
       return result();
-    } catch(e) { return {status:'UNKNOWN',issues:[{code:e.mlCode || 'PROFILE_COMPARISON_UNAVAILABLE',severity:'UNKNOWN'}],complete:false}; }
+    } catch(e) { return {status:'UNKNOWN',issues:[{code:e.dimsCode || 'PROFILE_COMPARISON_UNAVAILABLE',severity:'UNKNOWN'}],complete:false}; }
   }
   return {profile:profile,compare:compare};
 })();

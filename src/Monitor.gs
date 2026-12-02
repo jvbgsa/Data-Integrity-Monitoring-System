@@ -1,33 +1,27 @@
-/**
- * MonitorScan 0.3.3 -- standalone, read-only source monitoring.
- * Native Google services only. Source values/formulas never enter persisted state.
- * MS Store contains immutable aggregate snapshots; pointers publish last.
- */
-var MonitorScanEngine = (function () {
+/** Coordinates read-only table scans, approved profiles, scheduling and developer alerts. */
+var DIMSEngine = (function () {
   'use strict';
-  var PREFIX = 'monitorLizard.v3.';
-  var VERSION = '0.3.3';
+  var PREFIX = 'dims.v4.';
+  var VERSION = '0.4.1';
   var STORE_HEADERS = ['Key', 'Revision', 'Part', 'Parts', 'Payload'];
-  var TICK = 'MonitorScanTick', EDIT = 'MonitorScanEdited';
-  // Saved legacy trigger IDs can be safely disabled after an in-place upgrade.
-  var LEGACY_HANDLERS = ['monitorLizardTick', 'monitorLizardEdited'];
+  var TICK = 'DIMSTick', EDIT = 'DIMSEdited';
   var PART_SIZE = 35000, MAX_PARTS = 100, BUDGET_MS = 240000;
 
-  function fail(code, hint) { var e = new Error('MonitorScan: ' + code + (hint ? '. ' + hint : '')); e.mlCode = code; throw e; }
+  function fail(code, hint) { var e = new Error('Data Integrity Monitoring System: ' + code + (hint ? '. ' + hint : '')); e.dimsCode = code; throw e; }
   function safeCode(e) {
-    var c = e && (e.mlCode || e.message);
-    return typeof c === 'string' && /^ML_[A-Z0-9_]{1,90}$/.test(c) ? c : 'ML_OPERATION_FAILED';
+    return DIMSMigration.normalizeCode(e);
   }
   function props() { return PropertiesService.getScriptProperties(); }
   function readJson(key, fallback) {
     var value = props().getProperty(PREFIX + key);
     if (!value) return fallback;
-    try { return JSON.parse(value); } catch (e) { fail('ML_STATE_CORRUPT'); }
+    try { return JSON.parse(value); } catch (e) { fail('DIMS_STATE_CORRUPT'); }
   }
   function writeJson(key, value) {
     var text = JSON.stringify(value);
-    if (text.length > 7000) fail('ML_STATE_LIMIT');
+    if (text.length > 7000) fail('DIMS_STATE_LIMIT');
     props().setProperty(PREFIX + key, text);
+    if (props().getProperty(PREFIX + key) !== text) fail('DIMS_STATE_WRITE_UNVERIFIED');
   }
   function hash(text) {
     return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text, Utilities.Charset.UTF_8)
@@ -35,24 +29,40 @@ var MonitorScanEngine = (function () {
   }
   function locked(fn) {
     var lock = LockService.getScriptLock();
-    if (!lock.tryLock(1000)) fail('ML_MONITOR_BUSY');
-    try { return fn(); } finally { lock.releaseLock(); }
+    if (!lock.tryLock(1000)) fail('DIMS_MONITOR_BUSY');
+    try {
+      DIMSMigration.run();
+      return fn();
+    } catch (e) {
+      if (e && e.dimsCode && safeCode(e) === e.dimsCode) throw e;
+      fail(safeCode(e));
+    } finally { lock.releaseLock(); }
   }
   function blank(v) { return v === null || v === undefined || (typeof v === 'string' && !v.trim()); }
   function binding(a) {
     return hash(JSON.stringify([a.spreadsheetId, a.sheet, a.headerRow, a.dataRow]));
   }
-  function selectAssets(assetId) {
-    var all = MonitorScanControl.assets();
-    if (!all.length) fail('ML_NO_ENABLED_ASSETS');
-    var selected = assetId ? all.filter(function (a) { return a.id === assetId; }) : all;
-    if (!selected.length) fail('ML_ASSET_NOT_FOUND');
-    return selected;
+  function selectAssets(assetId, includeDisabled) {
+    if (assetId) return [DIMSControl.asset(assetId, { includeDisabled: includeDisabled === true })];
+    return DIMSControl.assets(includeDisabled === true);
+  }
+  /** Drafts do not generate incidents. Previously approved but redirected assets still do. */
+  function activeAssets() {
+    var scan = [], coverage = [], pending = [];
+    selectAssets().forEach(function (a) {
+      var baseline;
+      try { baseline = load('baseline.' + a.id); }
+      catch (e) { scan.push(a); coverage.push(a); return; }
+      if (!baseline) { pending.push(a); return; }
+      scan.push(a);
+      if (baseline.binding === binding(a)) coverage.push(a);
+    });
+    return { scan: scan, coverage: coverage, pending: pending };
   }
 
   function storeSheet() {
-    var s = MonitorScanControl.table('Store');
-    if (!s || JSON.stringify(s.getRange(4, 1, 1, 5).getValues()[0]) !== JSON.stringify(STORE_HEADERS)) fail('ML_STORE_UNAVAILABLE');
+    var s = DIMSControl.table('Store');
+    if (!s || JSON.stringify(s.getRange(4, 1, 1, 5).getValues()[0]) !== JSON.stringify(STORE_HEADERS)) fail('DIMS_STORE_UNAVAILABLE');
     return s;
   }
   function storeRows(s) {
@@ -60,21 +70,21 @@ var MonitorScanEngine = (function () {
   }
   function decodeRows(rows, key, pointer) {
     if (!pointer || !Number.isInteger(pointer.parts) || pointer.parts < 1 || pointer.parts > MAX_PARTS ||
-        typeof pointer.revision !== 'string' || !/^[a-f0-9]{64}$/.test(pointer.sha || '')) fail('ML_STORE_CORRUPT');
+        typeof pointer.revision !== 'string' || !/^[a-f0-9]{64}$/.test(pointer.sha || '')) fail('DIMS_STORE_CORRUPT');
     var parts = new Array(pointer.parts);
     rows.forEach(function (r) {
       if (r[0] !== key || r[1] !== pointer.revision) return;
       var n = Number(r[2]);
       if (!Number.isInteger(n) || n < 1 || n > pointer.parts || Number(r[3]) !== pointer.parts ||
-          typeof r[4] !== 'string' || parts[n - 1] !== undefined) fail('ML_STORE_CORRUPT');
+          typeof r[4] !== 'string' || parts[n - 1] !== undefined) fail('DIMS_STORE_CORRUPT');
       parts[n - 1] = r[4];
     });
-    for (var i = 0; i < parts.length; i++) if (parts[i] === undefined) fail('ML_STORE_INCOMPLETE');
+    for (var i = 0; i < parts.length; i++) if (parts[i] === undefined) fail('DIMS_STORE_INCOMPLETE');
     var encoded = parts.join('');
-    if (hash(encoded) !== pointer.sha) fail('ML_STORE_CORRUPT');
+    if (hash(encoded) !== pointer.sha) fail('DIMS_STORE_CORRUPT');
     try {
       return JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(encoded)).getDataAsString('UTF-8'));
-    } catch (e) { fail('ML_STORE_CORRUPT'); }
+    } catch (e) { fail('DIMS_STORE_CORRUPT'); }
   }
   function load(key) {
     var pointer = readJson('pointer.' + key, null);
@@ -88,7 +98,7 @@ var MonitorScanEngine = (function () {
     var s = storeSheet(), old = readJson('pointer.' + key, null);
     var encoded = Utilities.base64EncodeWebSafe(JSON.stringify(value), Utilities.Charset.UTF_8);
     var parts = Math.ceil(encoded.length / PART_SIZE);
-    if (!parts || parts > MAX_PARTS) fail('ML_SNAPSHOT_LIMIT');
+    if (!parts || parts > MAX_PARTS) fail('DIMS_SNAPSHOT_LIMIT');
     var revision = Utilities.getUuid();
     var rows = Array.from({ length: parts }, function (_, i) {
       return [key, revision, i + 1, parts, encoded.slice(i * PART_SIZE, (i + 1) * PART_SIZE)];
@@ -124,13 +134,13 @@ var MonitorScanEngine = (function () {
   }
   function capture(a, rules) {
     var book = SpreadsheetApp.openById(a.spreadsheetId);
-    if (book.getId() === MonitorScanControl.book().getId()) fail('ML_CONTROL_CANNOT_BE_SOURCE');
+    if (book.getId() === DIMSControl.book().getId()) fail('DIMS_CONTROL_CANNOT_BE_SOURCE');
     var sheet = book.getSheetByName(a.sheet);
-    if (!sheet) fail('ML_SOURCE_TAB_MISSING');
+    if (!sheet) fail('DIMS_SOURCE_TAB_MISSING');
     var width = sheet.getLastColumn(), last = sheet.getLastRow();
     var height = Math.max(0, last - a.dataRow + 1);
-    if (width < 1 || last < a.headerRow) fail('ML_SOURCE_HEADER_MISSING');
-    if (width > a.maxColumns || height > a.maxRows || width * (height + a.dataRow - 1) > a.maxCells) fail('ML_SCAN_LIMIT_EXCEEDED');
+    if (width < 1 || last < a.headerRow) fail('DIMS_SOURCE_HEADER_MISSING');
+    if (width > a.maxColumns || height > a.maxRows || width * (height + a.dataRow - 1) > a.maxCells) fail('DIMS_SCAN_LIMIT_EXCEEDED');
     var headers = sheet.getRange(a.headerRow, 1, 1, width).getValues()[0].map(function (v) { return String(v === null ? '' : v).trim(); });
     var range = height ? sheet.getRange(a.dataRow, 1, height, width) : null;
     var values = range ? range.getValues() : [];
@@ -139,8 +149,8 @@ var MonitorScanEngine = (function () {
     var leading = a.dataRow > 1 ? sheet.getRange(1, 1, a.dataRow - 1, width).getFormulasR1C1() : [];
     // Dimension/header changes during separate service reads are incomplete coverage.
     if (sheet.getLastRow() !== last || sheet.getLastColumn() !== width ||
-        JSON.stringify(sheet.getRange(a.headerRow, 1, 1, width).getValues()[0].map(function (v) { return String(v === null ? '' : v).trim(); })) !== JSON.stringify(headers)) fail('ML_SOURCE_CHANGED_DURING_SCAN');
-    var p = MonitorScanProfile.profile({ headers: headers, rows: values, formulas: formulas, complete: true }, rules);
+        JSON.stringify(sheet.getRange(a.headerRow, 1, 1, width).getValues()[0].map(function (v) { return String(v === null ? '' : v).trim(); })) !== JSON.stringify(headers)) fail('DIMS_SOURCE_CHANGED_DURING_SCAN');
+    var p = DIMSProfile.profile({ headers: headers, rows: values, formulas: formulas, complete: true }, rules);
     var anchors = [], overflow = false;
     leading.forEach(function (row, r) { row.forEach(function (f, c) {
       if (!f) return;
@@ -165,16 +175,16 @@ var MonitorScanEngine = (function () {
   }
   function inspect(a) {
     var baseline = load('baseline.' + a.id);
-    if (!baseline) return { result: unavailable('ML_BASELINE_REQUIRED'), profile: null };
-    if (baseline.binding !== binding(a)) return { result: unavailable('ML_ASSET_CONFIG_CHANGED'), profile: null };
+    if (!baseline) return { result: unavailable('DIMS_BASELINE_REQUIRED'), profile: null };
+    if (baseline.binding !== binding(a)) return { result: unavailable('DIMS_ASSET_CONFIG_CHANGED'), profile: null };
     var p = capture(a, baseline.rules);
-    var r = MonitorScanProfile.compare(baseline, p);
+    var r = DIMSProfile.compare(baseline, p);
     var recent = load('healthy.' + a.id);
-    if (recent && recent.binding === baseline.binding && recent.baselineRevision === baseline.revision) r = combine(r, MonitorScanProfile.compare({ profile: recent.profile, rules: baseline.rules, approvedAt: baseline.approvedAt, revision: baseline.revision }, p));
+    if (recent && recent.binding === baseline.binding && recent.baselineRevision === baseline.revision) r = combine(r, DIMSProfile.compare({ profile: recent.profile, rules: baseline.rules, approvedAt: baseline.approvedAt, revision: baseline.revision }, p));
     if (a.refreshCell) {
       var now = Date.now(), stamp = p.refreshSuccessAt;
-      if (!Number.isFinite(stamp) || stamp > now + 300000) r = combine(r, unavailable('ML_REFRESH_TIMESTAMP_INVALID'));
-      else if (now - stamp > a.refreshMaxHours * 3600000) r = combine(r, { status: 'CRITICAL', complete: true, issues: [{ code: 'ML_REFRESH_OVERDUE', severity: 'CRITICAL' }] });
+      if (!Number.isFinite(stamp) || stamp > now + 300000) r = combine(r, unavailable('DIMS_REFRESH_TIMESTAMP_INVALID'));
+      else if (now - stamp > a.refreshMaxHours * 3600000) r = combine(r, { status: 'CRITICAL', complete: true, issues: [{ code: 'DIMS_REFRESH_OVERDUE', severity: 'CRITICAL' }] });
     }
     return { result: r, profile: p, baseline: baseline };
   }
@@ -182,13 +192,13 @@ var MonitorScanEngine = (function () {
     return hash(JSON.stringify([result.status, result.issues.map(function (i) { return [i.code, i.column || '', i.severity]; }).sort()]));
   }
   function recipients(a, settings) {
-    // MonitorScanControl resolves default recipients when the asset override is blank.
+    // DIMSControl resolves default recipients when the asset override is blank.
     return Array.from(new Set([a.ownerEmail].concat(a.recipients || []).filter(Boolean)));
   }
   function send(a, settings, result, recovery, observation) {
     var to = recipients(a, settings);
-    if (!to.length || MailApp.getRemainingDailyQuota() < to.length) fail('ML_EMAIL_QUOTA_OR_RECIPIENTS');
-    var lines = ['MonitorScan ' + VERSION, 'Asset: ' + a.id, 'Status: ' + result.status,
+    if (!to.length || MailApp.getRemainingDailyQuota() < to.length) fail('DIMS_EMAIL_QUOTA_OR_RECIPIENTS');
+    var lines = ['Data Integrity Monitoring System ' + VERSION, 'Asset: ' + a.id, 'Status: ' + result.status,
       'Checked: ' + new Date().toISOString(), 'Data tab: ' + a.sheet,
       'Source: https://docs.google.com/spreadsheets/d/' + a.spreadsheetId + '/edit', ''];
     if (recovery) lines.push('The current scan passed the approved checks. The previously reported incident has recovered.');
@@ -206,9 +216,10 @@ var MonitorScanEngine = (function () {
       });
       if (result.issues.length > 30) lines.push('Additional findings: ' + (result.issues.length - 30));
     }
-    lines.push('', 'No source rows or cell values are included in this email.', 'Review: ' + MonitorScanControl.book().getUrl());
-    MailApp.sendEmail({ to: to.join(','), subject: '[MonitorScan] ' + a.id + ' ' + (recovery ? 'RECOVERED' : result.status), body: lines.join('\n') });
+    lines.push('', 'No source rows or cell values are included in this email.', 'Review: ' + DIMSControl.book().getUrl());
+    MailApp.sendEmail({ to: to.join(','), subject: '[DIMS] ' + a.id + ' ' + (recovery ? 'RECOVERED' : result.status), body: lines.join('\n') });
   }
+  /** Confirm consecutive nonhealthy scans, deduplicate findings, and send one healthy recovery. */
   function process(a, settings) {
     var started = Date.now(), pendingKey = PREFIX + 'dirty.' + a.spreadsheetId;
     var dirtyBefore = props().getProperty(pendingKey), old = readJson('state.' + a.id, {});
@@ -227,8 +238,8 @@ var MonitorScanEngine = (function () {
       mailFailed: false };
     if (r.status === 'HEALTHY' && p) save('healthy.' + a.id, { binding: item.baseline.binding, baselineRevision: item.baseline.revision, profile: p });
     writeJson('state.' + a.id, state); // Pending delivery persists before email.
-    MonitorScanControl.writeStatus(a.id, state);
-    if (old.signature !== sig) MonitorScanControl.appendHistory(Object.assign({ assetId: a.id }, state));
+    DIMSControl.writeStatus(a.id, state);
+    if (old.signature !== sig) DIMSControl.appendHistory(Object.assign({ assetId: a.id }, state));
     // A spreadsheet can contain several registered tables. A dirty token is only
     // cleared by run() once every table in that spreadsheet has been scanned.
     state.dirtyObserved = dirtyBefore;
@@ -241,10 +252,10 @@ var MonitorScanEngine = (function () {
           send(a, settings, r, recovery, item);
           state.open = !recovery; state.notifiedSignature = recovery ? '' : sig; state.lastSentAt = now;
         } catch (e) {
-          state.mailFailed = true; state.code = 'ML_NOTIFICATION_FAILED';
+          state.mailFailed = true; state.code = 'DIMS_NOTIFICATION_FAILED';
           delete state.dirtyObserved; writeJson('state.' + a.id, state);
-          MonitorScanControl.writeStatus(a.id, Object.assign({}, state, { status: 'UNKNOWN', complete: false }));
-          fail('ML_NOTIFICATION_FAILED');
+          DIMSControl.writeStatus(a.id, Object.assign({}, state, { status: 'UNKNOWN', complete: false }));
+          fail('DIMS_NOTIFICATION_FAILED');
         }
         var dirty = state.dirtyObserved; delete state.dirtyObserved;
         writeJson('state.' + a.id, state); state.dirtyObserved = dirty;
@@ -253,10 +264,18 @@ var MonitorScanEngine = (function () {
     return state;
   }
 
+  /** The five-minute worker selects edits, confirmations and due full scans; it does not rescan every table each tick. */
   function run(force) {
     return locked(function () {
-      var start = Date.now(), settings = MonitorScanControl.settings(), assets = selectAssets();
+      var start = Date.now(), settings = DIMSControl.settings(), groups = activeAssets(), assets = groups.scan;
       writeJson('runner', { startedAt: start, status: 'RUNNING' });
+      groups.pending.forEach(function (a) {
+        DIMSControl.writeStatus(a.id, { status: 'PENDING', complete: false, checkedAt: Date.now(), code: 'DIMS_APPROVAL_REQUIRED' });
+      });
+      var coverageFailed = false;
+      if (triggerManifest() && scheduleState(groups.coverage, settings) !== 'UPGRADE_REQUIRED') {
+        try { reconcile(groups.coverage, settings, false, false); } catch (e) { coverageFailed = true; }
+      }
       var outcomes = [], selected = Object.create(null), tokens = Object.create(null);
       assets.forEach(function (a) {
         var state = readJson('state.' + a.id, {});
@@ -267,20 +286,20 @@ var MonitorScanEngine = (function () {
           selected[a.id] = true; tokens[a.spreadsheetId] = token;
         }
       });
-      var failed = false;
+      var failed = coverageFailed;
       for (var n = 0; n < assets.length; n++) {
         var a = assets[n]; if (!selected[a.id]) continue;
         if (Date.now() - start >= BUDGET_MS) {
-          var overdue = Object.assign({}, readJson('state.' + a.id, {}), { status: 'UNKNOWN', complete: false, deferred: true, lastAttemptAt: Date.now(), code: 'ML_RUN_BUDGET_EXCEEDED', issueCodes: ['ML_RUN_BUDGET_EXCEEDED'] });
+          var overdue = Object.assign({}, readJson('state.' + a.id, {}), { status: 'UNKNOWN', complete: false, deferred: true, lastAttemptAt: Date.now(), code: 'DIMS_RUN_BUDGET_EXCEEDED', issueCodes: ['DIMS_RUN_BUDGET_EXCEEDED'] });
           writeJson('state.' + a.id, overdue);
-          MonitorScanControl.writeStatus(a.id, overdue); failed = true; continue;
+          DIMSControl.writeStatus(a.id, overdue); failed = true; continue;
         }
         try {
           var state = process(a, settings); delete state.dirtyObserved;
           outcomes.push({ asset: a.id, status: state.status, rows: state.rows, columns: state.columns });
         } catch (e) {
           failed = true;
-          MonitorScanControl.writeStatus(a.id, { status: 'UNKNOWN', complete: false, checkedAt: Date.now(), code: safeCode(e) });
+          DIMSControl.writeStatus(a.id, { status: 'UNKNOWN', complete: false, checkedAt: Date.now(), code: safeCode(e) });
         }
       }
       // Clear only the token this pass observed and only if no table was skipped.
@@ -289,30 +308,51 @@ var MonitorScanEngine = (function () {
         if (allScanned && tokens[sourceId] && props().getProperty(PREFIX + 'dirty.' + sourceId) === tokens[sourceId]) props().deleteProperty(PREFIX + 'dirty.' + sourceId);
       });
       writeJson('runner', { startedAt: start, completedAt: Date.now(), status: failed ? 'UNKNOWN' : 'COMPLETE', assetsScanned: outcomes.length });
-      var schedule = scheduleState(assets, settings);
-      MonitorScanControl.writeStatus('__monitor__', { status: failed || schedule !== 'INSTALLED' || !settings.emailEnabled ? 'UNKNOWN' : 'HEALTHY',
+      var schedule = scheduleState(groups.coverage, settings);
+      DIMSControl.writeStatus('__monitor__', { status: failed || schedule !== 'INSTALLED' || !settings.emailEnabled ? 'UNKNOWN' : 'HEALTHY',
         complete: !failed && schedule === 'INSTALLED' && settings.emailEnabled, checkedAt: Date.now(),
-        code: failed ? 'ML_RUN_INCOMPLETE' : schedule !== 'INSTALLED' ? 'ML_SCHEDULE_NOT_VERIFIED' : !settings.emailEnabled ? 'ML_EMAIL_DISABLED' : 'ML_RUN_COMPLETE' });
-      if (failed) fail('ML_RUN_INCOMPLETE');
+        code: failed ? 'DIMS_RUN_INCOMPLETE' : schedule !== 'INSTALLED' ? 'DIMS_SCHEDULE_NOT_VERIFIED' : !settings.emailEnabled ? 'DIMS_EMAIL_DISABLED' : 'DIMS_RUN_COMPLETE' });
+      if (failed) fail('DIMS_RUN_INCOMPLETE');
       return outcomes;
     });
   }
   function setup() {
-    return locked(function () { return MonitorScanControl.create(); });
+    return locked(function () {
+      var result = DIMSControl.create(), manifest = triggerManifest();
+      if (manifest) {
+        var currentUser = '';
+        try { currentUser = Session.getEffectiveUser().getEmail(); } catch (ignored) {}
+        if (!currentUser || manifest.owner && manifest.owner.toLowerCase() !== currentUser.toLowerCase()) {
+          result.schedule = 'OPERATIONAL_OWNER_UPGRADE_REQUIRED';
+        } else {
+          try {
+            ownedVisible(manifest, ScriptApp.getProjectTriggers());
+            var reconciled = reconcile(activeAssets().coverage, DIMSControl.settings(), false, false);
+            result.schedule = reconciled.status;
+          } catch (e) {
+            if (safeCode(e) === 'DIMS_TRIGGER_OWNER_OR_STATE_MISMATCH') result.schedule = 'OPERATIONAL_OWNER_UPGRADE_REQUIRED';
+            else throw e;
+          }
+        }
+      }
+      return result;
+    });
   }
+  /** No argument discovers only unapproved assets. An explicit selection may refresh a disabled or existing asset's draft. */
   function discover(assetId) {
     return locked(function () {
-      return selectAssets(assetId).map(function (a) {
+      var assets = selectAssets(assetId, true).filter(function (a) { return assetId || !load('baseline.' + a.id); });
+      return assets.map(function (a) {
         var p = capture(a), revision = Utilities.getUuid();
         save('candidate.' + a.id, { profile: p, revision: revision, binding: binding(a), discoveredAt: Date.now() });
-        MonitorScanControl.writeReview(a, p, revision);
-        MonitorScanControl.writeStatus(a.id, { status: 'UNKNOWN', complete: false, checkedAt: Date.now(), rows: p.rowCount, columns: p.columnCount, code: 'ML_REVIEW_REQUIRED' });
+        DIMSControl.writeReview(a, p, revision);
+        DIMSControl.writeStatus(a.id, { status: 'UNKNOWN', complete: false, checkedAt: Date.now(), rows: p.rowCount, columns: p.columnCount, code: 'DIMS_REVIEW_REQUIRED' });
         return { asset: a.id, columns: p.columnCount, rows: p.rowCount, status: 'REVIEW_REQUIRED' };
       });
     });
   }
   /** Aggregate diagnostics only; never serialize the frame, formulas or markers. */
-  function rejectApproval(a, p, rules, checked) {
+  function rejectApproval(a, p, rules, checked, reasonCode) {
     var issues = checked && Array.isArray(checked.issues) ? checked.issues : [];
     var report = { asset: a.id, status: checked && checked.status || 'UNKNOWN', totalIssues: issues.length,
       omittedIssues: Math.max(0, issues.length - 20), issues: [] };
@@ -344,128 +384,253 @@ var MonitorScanEngine = (function () {
     }).join('; ');
     // Logging is supplementary: a logging failure cannot permit approval.
     try { console.log(JSON.stringify(report)); } catch (ignored) {}
-    fail('ML_APPROVAL_REQUIRES_VALID_CURRENT_DATA', report.status + ': ' + (brief || 'APPROVAL_CHECK_UNAVAILABLE') + '. See the execution log for aggregate findings.');
+    fail(reasonCode || 'DIMS_APPROVAL_REQUIRES_VALID_CURRENT_DATA', report.status + ': ' + (brief || 'APPROVAL_CHECK_UNAVAILABLE') + '. See the execution log for aggregate findings.');
   }
+  /** Approve reviewed new assets owned by this user; explicit selection permits intentional baseline replacement. */
   function approve(assetId) {
     return locked(function () {
       var who = Session.getEffectiveUser().getEmail();
-      if (!who) fail('ML_APPROVER_IDENTITY_UNAVAILABLE');
-      var owned = selectAssets(assetId).filter(function (a) { return a.ownerEmail.toLowerCase() === who.toLowerCase(); });
-      if (!owned.length) fail('ML_ASSET_OWNER_MUST_APPROVE');
+      if (!who) fail('DIMS_APPROVER_IDENTITY_UNAVAILABLE');
+      var owned = selectAssets(assetId, true).filter(function (a) {
+        return a.ownerEmail.toLowerCase() === who.toLowerCase() && (assetId || !load('baseline.' + a.id));
+      });
+      if (assetId && !owned.length) fail('DIMS_ASSET_OWNER_MUST_APPROVE');
+      if (!assetId) owned = owned.filter(function (a) {
+        var candidate = load('candidate.' + a.id);
+        if (!candidate) return false;
+        try { DIMSControl.readApproval(a.id, candidate.revision, candidate.profile); return true; }
+        catch (e) { if (safeCode(e) === 'DIMS_REVIEW_NOT_APPROVED') return false; throw e; }
+      });
       return owned.map(function (a) {
         var candidate = load('candidate.' + a.id);
-        if (!candidate || candidate.binding !== binding(a)) fail('ML_DISCOVER_FIRST');
-        var rules = MonitorScanControl.readApproval(a.id, candidate.revision, candidate.profile);
-        var p = capture(a, rules), checked = MonitorScanProfile.compare({ profile: candidate.profile, rules: rules, approvedAt: candidate.discoveredAt, revision: candidate.revision }, p);
+        if (!candidate || candidate.binding !== binding(a)) fail('DIMS_DISCOVER_FIRST');
+        var rules = DIMSControl.readApproval(a.id, candidate.revision, candidate.profile);
+        var p = capture(a, rules), checked = DIMSProfile.compare({ profile: candidate.profile, rules: rules, approvedAt: candidate.discoveredAt, revision: candidate.revision }, p);
         // A changed candidate or failing rule cannot be blessed by an old review.
         if (checked.status !== 'HEALTHY') rejectApproval(a, p, rules, checked);
-        if (!p.rowCount) fail('ML_EMPTY_BASELINE_NOT_ALLOWED');
+        if (!p.rowCount) fail('DIMS_EMPTY_BASELINE_NOT_ALLOWED');
         var baseline = { profile: p, rules: rules, binding: candidate.binding, approvedAt: Date.now(), approvedBy: who, revision: Utilities.getUuid() };
         // Preserve an already notified incident until a real healthy scan sends recovery.
         var old = readJson('state.' + a.id, {});
         writeJson('state.' + a.id, Object.assign({}, old, { checkedAt: 0, consecutive: 0 }));
         save('baseline.' + a.id, baseline);
-        MonitorScanControl.appendHistory({ assetId: a.id, status: 'PENDING', issueCodes: ['ML_BASELINE_APPROVED'], checkedAt: Date.now(), rows: p.rowCount, columns: p.columnCount, revision: baseline.revision });
-        MonitorScanControl.writeStatus(a.id, { status: 'UNKNOWN', complete: false, checkedAt: Date.now(), rows: p.rowCount, columns: p.columnCount, code: 'ML_BASELINE_APPROVED_SCAN_REQUIRED' });
+        DIMSControl.appendHistory({ assetId: a.id, status: 'PENDING', issueCodes: ['DIMS_BASELINE_APPROVED'], checkedAt: Date.now(), rows: p.rowCount, columns: p.columnCount, revision: baseline.revision });
+        DIMSControl.writeStatus(a.id, { status: 'UNKNOWN', complete: false, checkedAt: Date.now(), rows: p.rowCount, columns: p.columnCount, code: 'DIMS_BASELINE_APPROVED_SCAN_REQUIRED' });
         return { asset: a.id, status: 'APPROVED' };
       });
     });
   }
   function edited(e) {
     if (!e || !e.source || typeof e.source.getId !== 'function') return;
-    // No source reads, scans, mail, or control-workbook writes in edit handlers.
+    /** Complete the one-time upgrade before writing a new-namespace dirty token. */
+    if (!readJson('migrationComplete', false)) locked(function () {});
+    /** No source reads, table scans or mail in edit handlers. */
     props().setProperty(PREFIX + 'dirty.' + e.source.getId(), String(Date.now()));
   }
   function triggerManifest() { return readJson('triggers', null); }
   function scheduleSignature(assets, settings) {
     return hash(JSON.stringify([Array.from(new Set(assets.map(function (a) { return a.spreadsheetId; }))).sort(), settings.editTriggersEnabled]));
   }
+  function legacyHandlers() { return DIMSMigration.legacyHandlers(); }
+  function handlers() { return [TICK, EDIT].concat(legacyHandlers()); }
+  function operator() {
+    var user = Session.getEffectiveUser().getEmail();
+    if (!user) fail('DIMS_OPERATIONAL_OWNER_IDENTITY_REQUIRED');
+    return user;
+  }
+  function checkOperator(manifest) {
+    var user = operator();
+    if (manifest && manifest.owner && manifest.owner.toLowerCase() !== user.toLowerCase()) fail('DIMS_OPERATIONAL_OWNER_REQUIRED');
+    return user;
+  }
+  /** Active IDs must be visible to this owner. Retired IDs are cleanup receipts only. */
+  function ownedVisible(manifest, triggers) {
+    if (!manifest || !Array.isArray(manifest.ids) || !manifest.ids.length ||
+        manifest.ids.some(function (id) { return typeof id !== 'string' || !id.trim(); }) ||
+        new Set(manifest.ids).size !== manifest.ids.length ||
+        (manifest.retiredIds !== undefined && (!Array.isArray(manifest.retiredIds) ||
+          manifest.retiredIds.some(function (id) { return typeof id !== 'string' || !id; }) ||
+          new Set(manifest.retiredIds).size !== manifest.retiredIds.length ||
+          manifest.retiredIds.some(function (id) { return manifest.ids.indexOf(id) >= 0; })))) fail('DIMS_TRIGGER_STATE_INVALID');
+    checkOperator(manifest);
+    var owned = triggers.filter(function (t) { return manifest.ids.indexOf(t.getUniqueId()) >= 0; });
+    if (owned.length !== manifest.ids.length || owned.some(function (t) { return handlers().indexOf(t.getHandlerFunction()) < 0; })) fail('DIMS_TRIGGER_OWNER_OR_STATE_MISMATCH');
+    if (owned.filter(function (t) { return t.getHandlerFunction() === TICK || DIMSMigration.isLegacyTimer(t.getHandlerFunction()); }).length !== 1) fail('DIMS_TRIGGER_STATE_INVALID');
+    return owned;
+  }
+  function sourceOf(trigger) {
+    var source = trigger.getTriggerSourceId();
+    if (typeof source !== 'string' || !source) fail('DIMS_TRIGGER_SOURCE_UNAVAILABLE');
+    return source;
+  }
   function scheduleState(assets, settings) {
     var manifest = triggerManifest();
     if (!manifest) return 'NOT_INSTALLED';
-    var visible;
-    try { visible = ownedVisible(manifest, ScriptApp.getProjectTriggers(), true); } catch (e) { return 'UNKNOWN'; }
-    if (visible.some(function (t) { return LEGACY_HANDLERS.indexOf(t.getHandlerFunction()) >= 0; })) return 'REINSTALL_REQUIRED';
-    return manifest.signature === scheduleSignature(assets, settings) ? 'INSTALLED' : 'REINSTALL_REQUIRED';
+    try {
+      var visible = ownedVisible(manifest, ScriptApp.getProjectTriggers());
+      if (visible.some(function (t) { return legacyHandlers().indexOf(t.getHandlerFunction()) >= 0; })) return 'UPGRADE_REQUIRED';
+      if (settings.editTriggersEnabled && assets.some(function (a) {
+        return !visible.some(function (t) { return t.getHandlerFunction() === EDIT && sourceOf(t) === a.spreadsheetId; });
+      })) return 'COVERAGE_PENDING';
+      return 'INSTALLED';
+    } catch (e) { return 'UNKNOWN'; }
   }
-  function ownedVisible(manifest, triggers, allowLegacy) {
-    if (!manifest || !Array.isArray(manifest.ids) || !manifest.ids.length ||
-        manifest.ids.some(function (id) { return typeof id !== 'string' || !id.trim(); }) ||
-        new Set(manifest.ids).size !== manifest.ids.length) fail('ML_TRIGGER_STATE_INVALID');
-    var owned = triggers.filter(function (t) { return manifest.ids.indexOf(t.getUniqueId()) >= 0; });
-    var allowed = allowLegacy ? [TICK, EDIT].concat(LEGACY_HANDLERS) : [TICK, EDIT];
-    if (owned.length !== manifest.ids.length || owned.some(function (t) { return allowed.indexOf(t.getHandlerFunction()) < 0; })) fail('ML_TRIGGER_OWNER_OR_STATE_MISMATCH');
-    if (owned.filter(function (t) { return t.getHandlerFunction() === TICK || (allowLegacy && t.getHandlerFunction() === LEGACY_HANDLERS[0]); }).length !== 1) fail('ML_TRIGGER_STATE_INVALID');
-    return owned;
+  /** Delete only saved cleanup IDs; never infer ownership from a handler name. */
+  function cleanupRetired(manifest) {
+    if (!manifest || !(manifest.retiredIds || []).length) return manifest;
+    checkOperator(manifest);
+    var visible = ScriptApp.getProjectTriggers(), keep = [];
+    manifest.retiredIds.forEach(function (id) {
+      var trigger = visible.filter(function (t) { return t.getUniqueId() === id; })[0];
+      if (!trigger) return;
+      if (handlers().indexOf(trigger.getHandlerFunction()) < 0) { keep.push(id); return; }
+      try { ScriptApp.deleteTrigger(trigger); } catch (e) { keep.push(id); }
+    });
+    var cleaned = Object.assign({}, manifest, { retiredIds: keep });
+    writeJson('triggers', cleaned);
+    return cleaned;
+  }
+  /** Keep the timer and existing source IDs; stage new coverage before retiring old IDs. */
+  function reconcile(assets, settings, start, deferCleanup) {
+    var old = triggerManifest(), visible = ScriptApp.getProjectTriggers(), user = checkOperator(old);
+    var owned = old ? ownedVisible(old, visible) : [];
+    var recorded = old ? old.ids.concat(old.retiredIds || []) : [];
+    if (visible.some(function (t) { return handlers().indexOf(t.getHandlerFunction()) >= 0 && recorded.indexOf(t.getUniqueId()) < 0; })) fail('DIMS_UNREGISTERED_MONITOR_TRIGGER');
+    if (!old && !start) return { status: 'NOT_INSTALLED', manifest: null, previous: null, created: [] };
+    var created = [], active = [], needed = settings.editTriggersEnabled ? Array.from(new Set(assets.map(function (a) { return a.spreadsheetId; }))).sort() : [];
+    try {
+      var timer = owned.filter(function (t) { return t.getHandlerFunction() === TICK; })[0];
+      if (!timer) { timer = ScriptApp.newTrigger(TICK).timeBased().everyMinutes(5).create(); created.push(timer); }
+      active.push(timer);
+      needed.forEach(function (id) {
+        var trigger = owned.filter(function (t) { return t.getHandlerFunction() === EDIT && sourceOf(t) === id; })[0];
+        if (!trigger) { trigger = ScriptApp.newTrigger(EDIT).forSpreadsheet(id).onEdit().create(); created.push(trigger); }
+        active.push(trigger);
+      });
+      var ids = active.map(function (t) { return t.getUniqueId(); });
+      var retired = recorded.filter(function (id) { return ids.indexOf(id) < 0; });
+      var manifest = { ids: ids, retiredIds: Array.from(new Set(retired)), signature: scheduleSignature(assets, settings),
+        installedAt: old && old.installedAt || Date.now(), owner: user, sourceIds: needed };
+      writeJson('triggers', manifest);
+      if (!deferCleanup) { try { manifest = cleanupRetired(manifest); } catch (ignored) {} }
+      return { status: old ? (created.length ? 'UPDATED' : 'ALREADY_INSTALLED') : 'INSTALLED', manifest: manifest, previous: old, created: created };
+    } catch (e) {
+      if (old) {
+        try { rollbackCoverage({ previous: old, manifest: manifest || {}, created: created }); }
+        catch (ignored) {
+          if (props().getProperty(PREFIX + 'triggers') === JSON.stringify(old)) created.forEach(function (t) { try { ScriptApp.deleteTrigger(t); } catch (ignoreDelete) {} });
+        }
+      } else {
+        created.forEach(function (t) { try { ScriptApp.deleteTrigger(t); } catch (ignored) {} });
+        try { props().deleteProperty(PREFIX + 'triggers'); } catch (ignored) {}
+      }
+      fail('DIMS_TRIGGER_INSTALL_FAILED');
+    }
+  }
+  /** Save a cleanup receipt before rolling back newly staged coverage. */
+  function rollbackCoverage(receipt) {
+    if (!receipt || !receipt.manifest || !receipt.previous) return;
+    var restored = Object.assign({}, receipt.previous, { retiredIds: Array.from(new Set((receipt.previous.retiredIds || []).concat(receipt.created.map(function (t) { return t.getUniqueId(); })))) });
+    writeJson('triggers', restored);
+    cleanupRetired(restored);
   }
   function install() {
     return locked(function () {
-      var settings = MonitorScanControl.settings(), assets = selectAssets();
-      if (!settings.emailEnabled) fail('ML_ENABLE_EMAIL_FIRST');
-      assets.forEach(function (a) {
-        var b = load('baseline.' + a.id);
-        if (!b || b.binding !== binding(a)) fail('ML_APPROVE_ALL_ASSETS_FIRST');
-        if (!recipients(a, settings).length) fail('ML_RECIPIENT_REQUIRED');
-      });
-      var sourceIds = Array.from(new Set(assets.map(function (a) { return a.spreadsheetId; }))).sort();
-      var sig = scheduleSignature(assets, settings);
-      var visible = ScriptApp.getProjectTriggers(), old = triggerManifest();
-      if (old) {
-        var oldTriggers = ownedVisible(old, visible, true);
-        if (oldTriggers.some(function (t) { return LEGACY_HANDLERS.indexOf(t.getHandlerFunction()) >= 0; })) fail('ML_DISABLE_LEGACY_SCHEDULE_FIRST');
-        if (old.signature !== sig) fail('ML_DISABLE_BEFORE_REINSTALL');
-        return { status: 'ALREADY_INSTALLED', triggerCount: old.ids.length };
+      var settings = DIMSControl.settings(), assets = activeAssets();
+      if (!settings.emailEnabled) fail('DIMS_ENABLE_EMAIL_FIRST');
+      if (!assets.coverage.length) fail('DIMS_NO_ACTIVE_APPROVED_ASSETS');
+      assets.coverage.forEach(function (a) { if (!recipients(a, settings).length) fail('DIMS_RECIPIENT_REQUIRED'); });
+      var result = reconcile(assets.coverage, settings, true, false);
+      DIMSControl.writeStatus('__monitor__', { status: 'PENDING', complete: false, checkedAt: Date.now(), code: 'DIMS_SCHEDULE_INSTALLED_SCAN_REQUIRED' });
+      return { status: result.status, triggerCount: result.manifest.ids.length };
+    });
+  }
+  /** Add coverage before enabling a reviewed table; this operation never starts a new timer. */
+  function activate(assetId) {
+    return locked(function () {
+      if (!assetId) fail('DIMS_SELECT_ASSET_FIRST');
+      var manifest = triggerManifest(); checkOperator(manifest);
+      if (manifest) ownedVisible(manifest, ScriptApp.getProjectTriggers());
+      var a = DIMSControl.asset(assetId, { includeDisabled: true }), baseline = load('baseline.' + a.id);
+      if (!baseline || baseline.binding !== binding(a)) fail('DIMS_APPROVE_ASSET_FIRST');
+      var item = inspect(a);
+      if (item.result.status !== 'HEALTHY') rejectApproval(a, item.profile, baseline.rules, item.result, 'DIMS_ACTIVATION_REQUIRES_HEALTHY_CURRENT_DATA');
+      var settings = DIMSControl.settings(), assets = activeAssets().coverage.filter(function (v) { return v.id !== a.id; }).concat([a]);
+      var receipt = reconcile(assets, settings, false, true);
+      try { DIMSControl.setAssetEnabled(a.id, true); }
+      catch (e) {
+        if (safeCode(e) === 'DIMS_ASSET_ACTIVATION_ROLLBACK_FAILED') fail('DIMS_ASSET_ENABLE_STATE_UNKNOWN');
+        try { DIMSControl.setAssetEnabled(a.id, a.enabled === true); }
+        catch (restoreError) { fail('DIMS_ASSET_ENABLE_STATE_UNKNOWN'); }
+        try { rollbackCoverage(receipt); } catch (ignored) {}
+        fail('DIMS_ASSET_ENABLE_FAILED');
       }
-      if (visible.some(function (t) { return [TICK, EDIT].concat(LEGACY_HANDLERS).indexOf(t.getHandlerFunction()) >= 0; })) fail('ML_UNREGISTERED_MONITOR_TRIGGER');
-      var created = [];
-      try {
-        created.push(ScriptApp.newTrigger(TICK).timeBased().everyMinutes(5).create());
-        if (settings.editTriggersEnabled) sourceIds.forEach(function (id) { created.push(ScriptApp.newTrigger(EDIT).forSpreadsheet(id).onEdit().create()); });
-        writeJson('triggers', { ids: created.map(function (t) { return t.getUniqueId(); }), signature: sig,
-          installedAt: Date.now(), owner: Session.getEffectiveUser().getEmail(), sourceIds: sourceIds });
-      } catch (e) {
-        created.forEach(function (t) { try { ScriptApp.deleteTrigger(t); } catch (ignored) {} });
-        fail('ML_TRIGGER_INSTALL_FAILED');
-      }
-      MonitorScanControl.writeStatus('__monitor__', { status: 'PENDING', complete: false, checkedAt: Date.now(), code: 'ML_SCHEDULE_INSTALLED_SCAN_REQUIRED' });
-      return { status: 'INSTALLED', triggerCount: created.length };
+      if (receipt.manifest) { try { cleanupRetired(receipt.manifest); } catch (ignored) {} }
+      DIMSControl.writeStatus(a.id, { status: 'PENDING', complete: false, checkedAt: Date.now(), code: 'DIMS_ACTIVATED_SCAN_REQUIRED' });
+      return { asset: a.id, status: 'ENABLED', schedule: receipt.manifest ? 'INSTALLED' : 'NOT_INSTALLED' };
+    });
+  }
+  /** One asset can be disabled without stopping the shared timer. */
+  function deactivate(assetId) {
+    return locked(function () {
+      if (!assetId) fail('DIMS_SELECT_ASSET_FIRST');
+      var manifest = triggerManifest(); checkOperator(manifest);
+      if (manifest) ownedVisible(manifest, ScriptApp.getProjectTriggers());
+      var a = DIMSControl.asset(assetId, { includeDisabled: true });
+      DIMSControl.setAssetEnabled(a.id, false);
+      var cleanup = 'COMPLETE';
+      try { reconcile(activeAssets().coverage, DIMSControl.settings(), false, false); } catch (e) { cleanup = 'PENDING'; }
+      DIMSControl.writeStatus(a.id, { status: 'DISABLED', complete: false, checkedAt: Date.now(), code: cleanup === 'COMPLETE' ? 'DIMS_ASSET_DISABLED' : 'DIMS_DISABLED_TRIGGER_CLEANUP_PENDING' });
+      return { asset: a.id, status: 'DISABLED', cleanup: cleanup };
     });
   }
   function disable() {
     return locked(function () {
       var manifest = triggerManifest();
       if (!manifest) return { status: 'NOT_INSTALLED' };
-      ownedVisible(manifest, ScriptApp.getProjectTriggers(), true).forEach(function (t) { ScriptApp.deleteTrigger(t); });
+      var all = ScriptApp.getProjectTriggers();
+      ownedVisible(manifest, all).forEach(function (t) { ScriptApp.deleteTrigger(t); });
+      (manifest.retiredIds || []).forEach(function (id) {
+        var trigger = all.filter(function (t) { return t.getUniqueId() === id && handlers().indexOf(t.getHandlerFunction()) >= 0; })[0];
+        if (trigger) ScriptApp.deleteTrigger(trigger);
+      });
       props().deleteProperty(PREFIX + 'triggers');
-      MonitorScanControl.writeStatus('__monitor__', { status: 'DISABLED', complete: false, checkedAt: Date.now(), code: 'ML_SCHEDULE_DISABLED' });
+      DIMSControl.writeStatus('__monitor__', { status: 'DISABLED', complete: false, checkedAt: Date.now(), code: 'DIMS_SCHEDULE_DISABLED' });
       return { status: 'DISABLED' };
     });
   }
   function showStatus() {
     return locked(function () {
-      var now = Date.now(), settings = MonitorScanControl.settings(), assets = selectAssets();
-      var schedule = scheduleState(assets, settings);
+      var now = Date.now(), settings = DIMSControl.settings(), groups = activeAssets(), assets = groups.scan;
+      groups.pending.forEach(function (a) { DIMSControl.writeStatus(a.id, { status: 'PENDING', complete: false, checkedAt: now, code: 'DIMS_APPROVAL_REQUIRED' }); });
+      var schedule = scheduleState(groups.coverage, settings);
       var runner = readJson('runner', null);
       var runnerCurrent = runner && runner.completedAt && now - runner.completedAt <= 15 * 60000 && runner.status === 'COMPLETE';
-      MonitorScanControl.writeStatus('__monitor__', { checkedAt: now,
+      DIMSControl.writeStatus('__monitor__', { checkedAt: now,
         status: schedule === 'INSTALLED' && settings.emailEnabled && runnerCurrent ? 'HEALTHY' : 'UNKNOWN',
         complete: schedule === 'INSTALLED' && settings.emailEnabled && runnerCurrent,
-        code: schedule !== 'INSTALLED' ? 'ML_SCHEDULE_NOT_VERIFIED' : !settings.emailEnabled ? 'ML_EMAIL_DISABLED' : !runnerCurrent ? 'ML_TIMER_OVERDUE_OR_FAILED' : 'ML_TIMER_VERIFIED' });
+        code: schedule !== 'INSTALLED' ? 'DIMS_SCHEDULE_NOT_VERIFIED' : !settings.emailEnabled ? 'DIMS_EMAIL_DISABLED' : !runnerCurrent ? 'DIMS_TIMER_OVERDUE_OR_FAILED' : 'DIMS_TIMER_VERIFIED' });
       var records = assets.map(function (a) {
-        var state = readJson('state.' + a.id, {}), record = Object.assign({}, state);
-        if (!state.checkedAt || now - state.checkedAt > Math.max(15, settings.pollMinutes * 2) * 60000 || state.mailFailed) {
-          record.status = 'UNKNOWN'; record.complete = false;
-          record.code = state.mailFailed ? 'ML_NOTIFICATION_FAILED' : 'ML_SCAN_OVERDUE';
+        var state = {}, record;
+        try {
+          state = readJson('state.' + a.id, {}); record = Object.assign({}, state);
+          if (!state.checkedAt || now - state.checkedAt > Math.max(15, settings.pollMinutes * 2) * 60000 || state.mailFailed) {
+            record.status = 'UNKNOWN'; record.complete = false;
+            record.code = state.mailFailed ? 'DIMS_NOTIFICATION_FAILED' : 'DIMS_SCAN_OVERDUE';
+          }
+          var baseline = load('baseline.' + a.id);
+          if (!baseline || baseline.binding !== binding(a)) { record.status = 'UNKNOWN'; record.complete = false; record.code = 'DIMS_BASELINE_REQUIRED'; }
+          else if (state.baselineRevision !== baseline.revision) { record.status = 'UNKNOWN'; record.complete = false; record.code = 'DIMS_BASELINE_APPROVED_SCAN_REQUIRED'; }
+        } catch (e) {
+          record = { status: 'UNKNOWN', complete: false, code: safeCode(e) };
         }
-        var baseline = load('baseline.' + a.id);
-        if (!baseline || baseline.binding !== binding(a)) { record.status = 'UNKNOWN'; record.complete = false; record.code = 'ML_BASELINE_REQUIRED'; }
-        else if (state.baselineRevision !== baseline.revision) { record.status = 'UNKNOWN'; record.complete = false; record.code = 'ML_BASELINE_APPROVED_SCAN_REQUIRED'; }
-        MonitorScanControl.writeStatus(a.id, record);
+        DIMSControl.writeStatus(a.id, record);
         return { asset: a.id, status: record.status || 'UNKNOWN', checkedAt: state.checkedAt || null };
       });
+      groups.pending.forEach(function (a) { records.push({ asset: a.id, status: 'PENDING', checkedAt: null }); });
       return { version: VERSION, schedule: schedule, emailEnabled: settings.emailEnabled, assets: records, runner: runner };
     });
   }
-  return { version: VERSION, setup: setup, discover: discover, approve: approve, scanNow: function () { return run(true); },
-    tick: function () { return run(false); }, edited: edited, install: install, disable: disable, showStatus: showStatus };
+  return { version: VERSION, setup: setup, discover: discover, approve: approve, activate: activate, deactivate: deactivate,
+    scanNow: function () { return run(true); }, tick: function () { return run(false); }, edited: edited, install: install, disable: disable, showStatus: showStatus };
 })();
