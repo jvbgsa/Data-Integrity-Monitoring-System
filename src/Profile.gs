@@ -61,6 +61,10 @@ var MonitorScanProfile = (function () {
           typeof r.allowBlank!=='boolean' || typeof r.unique!=='boolean' ||
           !Array.isArray(r.markers) || Array.from(r.markers).some(function(m){return typeof m!=='string' || blank(m);}) ||
           new Set(r.markers).size!==r.markers.length) fail('ML_PROFILE_INVALID_RULES');
+      if(r.emailAnnotations!==undefined && (!Array.isArray(r.emailAnnotations) || !r.emailAnnotations.length ||
+          r.emailAnnotations.length>10 || r.types.indexOf('email')<0 ||
+          Array.from(r.emailAnnotations).some(function(s){return typeof s!=='string' || !s.trim() || s!==s.trim() || s.length>64;}) ||
+          new Set(r.emailAnnotations).size!==r.emailAnnotations.length)) fail('ML_PROFILE_INVALID_EMAIL_SUFFIX');
       return allowSchemaDrift && r.header!==headers[i]?null:r;
     });
   }
@@ -68,6 +72,12 @@ var MonitorScanProfile = (function () {
     if(type==='error') return false;
     if(type==='blank') return rule.allowBlank;
     if(typeof value==='string' && rule.markers.indexOf(value)>=0) return true;
+    if(typeof value==='string' && rule.types.indexOf('email')>=0 && rule.emailAnnotations) {
+      var displayed=value.trim();
+      if(rule.emailAnnotations.some(function(suffix){
+        return displayed.endsWith(suffix) && email(displayed.slice(0,-suffix.length).trim());
+      })) return true;
+    }
     return rule.types.indexOf('any')>=0 || rule.types.indexOf(type)>=0 ||
       (rule.types.indexOf('number')>=0 && type==='integer') ||
       (rule.types.indexOf('text')>=0 && typeof value==='string');

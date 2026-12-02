@@ -1,15 +1,16 @@
-/** MonitorScan 0.3: control workbook and owner review. Source data is never written. */
+/** MonitorScan 0.3.3: control workbook and owner review. Source data is never written. */
 var MonitorScanControl = (function () {
   'use strict';
-  var MARKER = 'MONITOR LIZARD CONTROL v3', HEADER_ROW = 4, DATA_ROW = 5;
+  var MARKER = 'MONITOR SCAN CONTROL v3', HEADER_ROW = 4, DATA_ROW = 5;
+  var MARKERS = [MARKER, 'MONITOR LIZARD CONTROL v3'];
   var CONTROL_KEY = 'monitorLizard.v3.control', MAX_CONTROL_ROWS = 10000, HISTORY_LIMIT = 1000;
   var HEADERS = {
-    'ML Settings': ['Setting', 'Value', 'Guidance'],
-    'ML Assets': ['Enabled', 'Asset ID', 'Spreadsheet ID', 'Data tab', 'Header row', 'First data row', 'Owner email', 'Alert recipients', 'Max rows', 'Max columns', 'Max cells', 'Successful refresh cell', 'Max refresh age hours', 'Refresh timestamp format'],
-    'ML Review': ['Asset ID', 'Revision', 'Column', 'Header', 'Observed types', 'Blank %', 'Error count', 'Formula %', 'Confidence', 'Suggested type', 'Approved types', 'Allow blank', 'Unique', 'Permitted markers', 'Approve'],
-    'ML Status': ['Asset ID', 'Checked at', 'Status', 'Complete', 'Rows', 'Columns', 'Issue codes', 'Last success', 'Message'],
-    'ML History': ['Time', 'Asset ID', 'Status', 'Issue codes', 'Rows', 'Columns', 'Revision'],
-    'ML Store': ['Key', 'Revision', 'Part', 'Parts', 'Payload']
+    'MS Settings': ['Setting', 'Value', 'Guidance'],
+    'MS Assets': ['Enabled', 'Asset ID', 'Spreadsheet ID', 'Data tab', 'Header row', 'First data row', 'Owner email', 'Alert recipients', 'Max rows', 'Max columns', 'Max cells', 'Successful refresh cell', 'Max refresh age hours', 'Refresh timestamp format'],
+    'MS Review': ['Asset ID', 'Revision', 'Column', 'Header', 'Observed types', 'Blank %', 'Error count', 'Formula %', 'Confidence', 'Suggested type', 'Approved types', 'Allow blank', 'Unique', 'Permitted markers', 'Approve'],
+    'MS Status': ['Asset ID', 'Checked at', 'Status', 'Complete', 'Rows', 'Columns', 'Issue codes', 'Last success', 'Message'],
+    'MS History': ['Time', 'Asset ID', 'Status', 'Issue codes', 'Rows', 'Columns', 'Revision'],
+    'MS Store': ['Key', 'Revision', 'Part', 'Parts', 'Payload']
   };
   var TYPES = ['any', 'text', 'email', 'url', 'dateText', 'numericText', 'integer', 'number', 'boolean', 'date'];
   var SETTINGS = ['emailEnabled', 'defaultRecipients', 'pollMinutes', 'remindHours', 'confirmScans', 'editTriggersEnabled'];
@@ -83,11 +84,22 @@ var MonitorScanControl = (function () {
     if (sheet.getMaxRows() < rows) sheet.insertRowsAfter(sheet.getMaxRows(), rows - sheet.getMaxRows());
     if (sheet.getMaxColumns() < cols) sheet.insertColumnsAfter(sheet.getMaxColumns(), cols - sheet.getMaxColumns());
   }
-  function owned(name, workbook) {
-    var sheet = (workbook || book()).getSheetByName(name), headings = HEADERS[name];
-    if (!sheet || !headings || sheet.getRange('A1').getValue() !== MARKER) fail('CONTROL_TAB_UNAVAILABLE');
+  function owned(name, workbook, allowMissing) {
+    var logical = String(name).replace(/^(?:MS|ML)[ _]/, '');
+    var canonical = 'MS ' + logical, headings = HEADERS[canonical];
+    if (!headings) fail('INVALID_CONTROL_TABLE', 'Use Settings, Assets, Review, Status, History or Store.');
+    var names = ['MS ' + logical, 'MS_' + logical, 'ML ' + logical, 'ML_' + logical];
+    var source = workbook || book();
+    var found = names.map(function (tab) { return { name: tab, sheet: source.getSheetByName(tab) }; }).filter(function (entry) { return entry.sheet; });
+    if (found.length > 1) fail('CONTROL_TAB_AMBIGUOUS', 'Multiple ' + logical + ' tabs: ' + found.map(function (entry) { return entry.name; }).join(', ') + '. Keep one intended control table; no tables were selected automatically.');
+    if (!found.length) {
+      if (allowMissing) return null;
+      fail('CONTROL_TAB_MISSING', 'Missing ' + logical + ' control tab. Accepted names: ' + names.join(', ') + '. Check the configured CONTROL workbook.');
+    }
+    var sheet = found[0].sheet;
+    if (MARKERS.indexOf(sheet.getRange('A1').getValue()) < 0) fail('CONTROL_MARKER_MISMATCH', found[0].name + ' cell A1 must contain exactly ' + MARKER + ' (or the recognized legacy marker). Existing cells were preserved.');
     var actual = sheet.getRange(HEADER_ROW, 1, 1, headings.length).getValues()[0];
-    if (actual.some(function (v, i) { return v !== headings[i]; })) fail('CONTROL_HEADINGS_CHANGED');
+    if (actual.some(function (v, i) { return v !== headings[i]; })) fail('CONTROL_HEADINGS_CHANGED', found[0].name + ' headings on row ' + HEADER_ROW + ' do not match the control layout.');
     return sheet;
   }
   function rows(sheet, width, rejectFormulas) {
@@ -112,19 +124,19 @@ var MonitorScanControl = (function () {
     extend(sheet, 100, headings.length);
     sheet.getRange('A1').setValue(MARKER);
     sheet.getRange('A2').setValue({
-      'ML Settings': 'Start with email disabled. Discover columns, review intended types, approve baselines, then enable the schedule.',
-      'ML Assets': 'One data table per asset. Source workbook must differ from this control workbook. Rows grow automatically; limits stop incomplete scans being marked healthy.',
-      'ML Review': 'Owner review: edit Approved types, Allow blank, Unique and Permitted markers; check Approve for every column. Use | between types or markers. Discovery replaces this asset\'s draft review.',
-      'ML Status': 'Latest recorded scan per asset. A timestamped result is not proof the schedule is currently running. Show status also checks schedule health.',
-      'ML History': 'Most recent 1,000 aggregate monitoring events. No source row samples are stored.',
-      'ML Store': 'Internal versioned aggregate profiles and approved contracts. Do not edit these rows.'
+      'MS Settings': 'Start with email disabled. Discover columns, review intended types, approve baselines, then enable the schedule.',
+      'MS Assets': 'One data table per asset. Source workbook must differ from this control workbook. Rows grow automatically; limits stop incomplete scans being marked healthy.',
+      'MS Review': 'Owner review: edit Approved types, Allow blank, Unique and Permitted markers; check Approve for every column. Use | between entries. Email suffix policy example: emailSuffix:[Inactive]. Discovery replaces this asset\'s draft review.',
+      'MS Status': 'Latest recorded scan per asset. A timestamped result is not proof the schedule is currently running. Show status also checks schedule health.',
+      'MS History': 'Most recent 1,000 aggregate monitoring events. No source row samples are stored.',
+      'MS Store': 'Internal versioned aggregate profiles and approved contracts. Do not edit these rows.'
     }[name]);
     sheet.getRange(HEADER_ROW, 1, 1, headings.length).setValues([headings]).setBackground('#173b35').setFontColor('#ffffff').setFontWeight('bold');
     sheet.getRange(DATA_ROW, 1, sheet.getMaxRows() - DATA_ROW + 1, headings.length).setNumberFormat('@');
     sheet.setFrozenRows(HEADER_ROW);
     sheet.setColumnWidths(1, headings.length, 145);
     sheet.setColumnWidth(1, 180);
-    if (name === 'ML Review') {
+    if (name === 'MS Review') {
       sheet.setColumnWidth(4, 230); sheet.setColumnWidth(5, 300); sheet.setColumnWidth(14, 220);
     }
   }
@@ -133,29 +145,27 @@ var MonitorScanControl = (function () {
     var existingId = PropertiesService.getScriptProperties().getProperty(CONTROL_KEY);
     if (existingId && spreadsheetId(existingId) !== resolved) fail('ML_CONTROL_WORKBOOK_CHANGE_REQUIRES_NEW_PROJECT', 'This project is already initialized for another control workbook. Reuse that workbook or create a new monitoring project. Changing an ID does not migrate approved baselines.');
     try { workbook = SpreadsheetApp.openById(resolved); } catch (e) { fail('CONTROL_WORKBOOK_UNAVAILABLE'); }
-    Object.keys(HEADERS).forEach(function (name) {
-      var existing = workbook.getSheetByName(name);
-      if (existing && existing.getRange('A1').getValue() !== MARKER) fail('CONTROL_TAB_NAME_CONFLICT');
-      if (existing) owned(name, workbook);
-    });
+    var existing = Object.create(null);
+    // Validate every existing alias before creating anything. Reuse owner data.
+    Object.keys(HEADERS).forEach(function (name) { existing[name] = owned(name, workbook, true); });
     var created = [];
     Object.keys(HEADERS).forEach(function (name) {
-      if (workbook.getSheetByName(name)) return;
+      if (existing[name]) return;
       var sheet = workbook.insertSheet(name); format(sheet, name); created.push(name);
-      if (name === 'ML Settings') {
+      if (name === 'MS Settings') {
         writeRows(sheet, [
           ['emailEnabled', false, 'Set TRUE after discovery and baseline approval. Setup and discovery never send mail.'],
           ['defaultRecipients', '', 'Comma-separated developer addresses; an asset can override these.'],
           ['pollMinutes', 60, 'Full scans run even without edits. Minimum 5; benchmark before tightening.'],
           ['remindHours', 24, 'Hours before another reminder for the same unresolved incident.'],
-          ['confirmScans', 2, 'Consecutive matching anomaly scans before an alert. UNKNOWN and schema changes may require immediate attention.'],
+          ['confirmScans', 2, 'Consecutive scans requiring attention before an alert. A healthy scan resets confirmation.'],
           ['editTriggersEnabled', true, 'TRUE adds one edit trigger per source spreadsheet; requires editor access. FALSE keeps scheduled polling only.']
         ], HEADERS[name].length);
         sheet.getRange(DATA_ROW, 2, 1, 1).insertCheckboxes().setValue(false);
         sheet.getRange(DATA_ROW + 5, 2, 1, 1).insertCheckboxes().setValue(true);
         sheet.setColumnWidth(3, 650);
       }
-      if (name === 'ML Assets') {
+      if (name === 'MS Assets') {
         writeRows(sheet, [[false, 'contracts', '', 'CHANGE_ME', 1, 2, '', '', 100000, 300, 1500000, '', '', '']], HEADERS[name].length);
         sheet.getRange(DATA_ROW, 1, 96, 1).insertCheckboxes();
         sheet.setColumnWidth(3, 300); sheet.setColumnWidth(4, 250);
@@ -165,7 +175,7 @@ var MonitorScanControl = (function () {
     return { createdTabs: created, controlSpreadsheetId: resolved };
   }
   function settings() {
-    var source = rows(owned('ML Settings'), HEADERS['ML Settings'].length, true), values = Object.create(null);
+    var source = rows(owned('MS Settings'), HEADERS['MS Settings'].length, true), values = Object.create(null);
     source.forEach(function (row) {
       var key = str(row[0]);
       if (SETTINGS.indexOf(key) < 0 || Object.prototype.hasOwnProperty.call(values, key)) fail('SETTINGS_KEYS_CHANGED');
@@ -181,7 +191,7 @@ var MonitorScanControl = (function () {
   }
   function assets() {
     var config = settings(), workbook = book(), seen = Object.create(null), result = [];
-    rows(owned('ML Assets', workbook), HEADERS['ML Assets'].length, true).forEach(function (r) {
+    rows(owned('MS Assets', workbook), HEADERS['MS Assets'].length, true).forEach(function (r) {
       if (!bool(r[0], false)) return;
       var id = str(r[1]);
       if (!/^[A-Za-z0-9_.-]{1,60}$/.test(id) || id === '__monitor__' || seen[id]) fail('ASSET_ID_INVALID_OR_DUPLICATE');
@@ -217,7 +227,7 @@ var MonitorScanControl = (function () {
   function writeReview(asset, profile, revision) {
     checkProfile(profile);
     if (!asset || !/^[A-Za-z0-9_.-]{1,60}$/.test(asset.id) || !str(revision)) fail('INVALID_REVIEW_REVISION');
-    var sheet = owned('ML Review'), keep = rows(sheet, HEADERS['ML Review'].length, true).filter(function (r) { return r[0] !== asset.id; });
+    var sheet = owned('MS Review'), keep = rows(sheet, HEADERS['MS Review'].length, true).filter(function (r) { return r[0] !== asset.id; });
     var next = profile.columns.map(function (c) {
       var observed = Object.keys(c.counts).filter(function (type) { return c.counts[type] > 0; }).map(function (type) { return type + ': ' + c.counts[type]; }).join('; ');
       var proposed = TYPES.indexOf(c.suggestedType) >= 0 ? c.suggestedType : '';
@@ -225,7 +235,7 @@ var MonitorScanControl = (function () {
         c.counts.error || 0, profile.rowCount ? c.formulaCount / profile.rowCount : 0, c.confidence, c.suggestedType,
         proposed, c.counts.blank > 0, false, '', false];
     });
-    writeRows(sheet, keep.concat(next), HEADERS['ML Review'].length);
+    writeRows(sheet, keep.concat(next), HEADERS['MS Review'].length);
     var count = keep.length + next.length;
     if (count) {
       [12, 13, 15].forEach(function (col) { sheet.getRange(DATA_ROW, col, count, 1).insertCheckboxes(); });
@@ -239,7 +249,7 @@ var MonitorScanControl = (function () {
   }
   function readApproval(assetId, revision, profile) {
     checkProfile(profile);
-    var review = rows(owned('ML Review'), HEADERS['ML Review'].length, true).filter(function (r) { return r[0] === assetId; });
+    var review = rows(owned('MS Review'), HEADERS['MS Review'].length, true).filter(function (r) { return r[0] === assetId; });
     if (review.length !== profile.columns.length) fail('REVIEW_COLUMNS_INCOMPLETE');
     var byIndex = Object.create(null);
     review.forEach(function (r) {
@@ -249,9 +259,23 @@ var MonitorScanControl = (function () {
       var types = str(r[10]).split('|').map(function (s) { return s.trim(); });
       if (!types.length || types.some(function (type) { return TYPES.indexOf(type) < 0; }) || new Set(types).size !== types.length || (types.indexOf('any') >= 0 && types.length > 1)) fail('INTENDED_TYPE_REQUIRED');
       var markerText = empty(r[13]) ? '' : String(r[13]);
-      var markers = markerText ? markerText.split('|').map(function (s) { return s.trim(); }) : [];
-      if (markers.length > 50 || markers.some(function (m) { return !m || m.length > 254; })) fail('INVALID_PERMITTED_MARKERS');
-      byIndex[index] = { index: index, header: profile.headers[index - 1], types: types, allowBlank: bool(r[11]), unique: bool(r[12]), markers: markers };
+      var entries = markerText ? markerText.split('|').map(function (s) { return s.trim(); }) : [];
+      if (entries.length > 50 || entries.some(function (m) { return !m || m.length > 254; })) fail('INVALID_PERMITTED_MARKERS');
+      var markers = [], suffixes = [];
+      entries.forEach(function (entry) {
+        if (/^emailSuffix:/i.test(entry)) {
+          var suffix = entry.slice(12).trim();
+          if (!suffix || suffix.length > 64 || suffixes.indexOf(suffix) >= 0 || suffixes.length >= 10) fail('INVALID_EMAIL_SUFFIX');
+          suffixes.push(suffix);
+        } else {
+          if (markers.indexOf(entry) >= 0) fail('INVALID_PERMITTED_MARKERS');
+          markers.push(entry);
+        }
+      });
+      if (suffixes.length && types.indexOf('email') < 0) fail('EMAIL_SUFFIX_REQUIRES_EMAIL_TYPE');
+      var rule = { index: index, header: profile.headers[index - 1], types: types, allowBlank: bool(r[11]), unique: bool(r[12]), markers: markers };
+      if (suffixes.length) rule.emailAnnotations = suffixes;
+      byIndex[index] = rule;
     });
     return profile.columns.map(function (c) { if (!byIndex[c.index]) fail('REVIEW_COLUMNS_INCOMPLETE'); return byIndex[c.index]; });
   }
@@ -270,7 +294,7 @@ var MonitorScanControl = (function () {
   function count(value) { return Number.isInteger(value) && value >= 0 ? value : ''; }
   function writeStatus(assetId, record) {
     if (!/^[A-Za-z0-9_.-]{1,60}$/.test(assetId) || !record) fail('INVALID_STATUS_RECORD');
-    var sheet = owned('ML Status'), entries = rows(sheet, HEADERS['ML Status'].length, false), matched = false;
+    var sheet = owned('MS Status'), entries = rows(sheet, HEADERS['MS Status'].length, false), matched = false;
     var note = str(record.message || record.code || '');
     if (!/^[A-Z0-9_ :.-]{0,160}$/.test(note)) note = '';
     var value = [assetId, time(record.checkedAt || record.at), statusValue(record), record.complete === true,
@@ -278,22 +302,22 @@ var MonitorScanControl = (function () {
       codes(record), time(record.lastSuccess), note];
     entries = entries.map(function (r) { if (r[0] !== assetId) return r; matched = true; return value; });
     if (!matched) entries.push(value);
-    writeRows(sheet, entries, HEADERS['ML Status'].length);
+    writeRows(sheet, entries, HEADERS['MS Status'].length);
   }
   function appendHistory(record) {
     if (!record) fail('INVALID_HISTORY_RECORD');
     var id = str(record.assetId || record.asset || record.id);
     if (!/^[A-Za-z0-9_.-]{1,60}$/.test(id)) fail('INVALID_HISTORY_RECORD');
-    var sheet = owned('ML History'), entries = rows(sheet, HEADERS['ML History'].length, false);
+    var sheet = owned('MS History'), entries = rows(sheet, HEADERS['MS History'].length, false);
     var revision = str(record.revision);
     if (!/^[A-Za-z0-9_.:-]{0,120}$/.test(revision)) revision = '';
     entries.push([time(record.checkedAt || record.at || record.time || Date.now()), id, statusValue(record), codes(record),
       count(record.rows === undefined ? record.rowCount : record.rows), count(record.columns === undefined ? record.columnCount : record.columns), revision]);
-    writeRows(sheet, entries.slice(-HISTORY_LIMIT), HEADERS['ML History'].length);
+    writeRows(sheet, entries.slice(-HISTORY_LIMIT), HEADERS['MS History'].length);
   }
   return {
-    create: create, book: book, settings: settings, assets: assets, writeReview: writeReview, readApproval: readApproval,
+    create: create, book: book, table: function (name) { return owned(name); }, settings: settings, assets: assets, writeReview: writeReview, readApproval: readApproval,
     writeStatus: writeStatus, appendHistory: appendHistory,
-    constants: { marker: MARKER, headerRow: HEADER_ROW, dataRow: DATA_ROW, headers: HEADERS, types: TYPES, historyLimit: HISTORY_LIMIT }
+    constants: { marker: MARKER, markers: MARKERS, headerRow: HEADER_ROW, dataRow: DATA_ROW, headers: HEADERS, types: TYPES, historyLimit: HISTORY_LIMIT }
   };
 }());

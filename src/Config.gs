@@ -1,4 +1,4 @@
-/** MonitorScan 0.3.1. Keep project-specific IDs in Google, not in GitHub. */
+/** MonitorScan 0.3.3. Keep project-specific IDs in Google, not in GitHub. */
 var MONITORSCAN_BOOTSTRAP = {
   // Leave this placeholder in Git. Standalone: set Script Property
   // MONITORSCAN_CONTROL_SPREADSHEET_ID to the control spreadsheet ID or URL.

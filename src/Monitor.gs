@@ -1,19 +1,19 @@
 /**
- * MonitorScan 0.3.1 -- standalone, read-only source monitoring.
+ * MonitorScan 0.3.3 -- standalone, read-only source monitoring.
  * Native Google services only. Source values/formulas never enter persisted state.
- * ML Store contains immutable aggregate snapshots; pointers publish last.
+ * MS Store contains immutable aggregate snapshots; pointers publish last.
  */
 var MonitorScanEngine = (function () {
   'use strict';
   var PREFIX = 'monitorLizard.v3.';
-  var VERSION = '0.3.1';
+  var VERSION = '0.3.3';
   var STORE_HEADERS = ['Key', 'Revision', 'Part', 'Parts', 'Payload'];
   var TICK = 'MonitorScanTick', EDIT = 'MonitorScanEdited';
   // Saved legacy trigger IDs can be safely disabled after an in-place upgrade.
   var LEGACY_HANDLERS = ['monitorLizardTick', 'monitorLizardEdited'];
   var PART_SIZE = 35000, MAX_PARTS = 100, BUDGET_MS = 240000;
 
-  function fail(code) { var e = new Error('MonitorScan: ' + code); e.mlCode = code; throw e; }
+  function fail(code, hint) { var e = new Error('MonitorScan: ' + code + (hint ? '. ' + hint : '')); e.mlCode = code; throw e; }
   function safeCode(e) {
     var c = e && (e.mlCode || e.message);
     return typeof c === 'string' && /^ML_[A-Z0-9_]{1,90}$/.test(c) ? c : 'ML_OPERATION_FAILED';
@@ -51,7 +51,7 @@ var MonitorScanEngine = (function () {
   }
 
   function storeSheet() {
-    var s = MonitorScanControl.book().getSheetByName('ML Store');
+    var s = MonitorScanControl.table('Store');
     if (!s || JSON.stringify(s.getRange(4, 1, 1, 5).getValues()[0]) !== JSON.stringify(STORE_HEADERS)) fail('ML_STORE_UNAVAILABLE');
     return s;
   }
@@ -311,6 +311,41 @@ var MonitorScanEngine = (function () {
       });
     });
   }
+  /** Aggregate diagnostics only; never serialize the frame, formulas or markers. */
+  function rejectApproval(a, p, rules, checked) {
+    var issues = checked && Array.isArray(checked.issues) ? checked.issues : [];
+    var report = { asset: a.id, status: checked && checked.status || 'UNKNOWN', totalIssues: issues.length,
+      omittedIssues: Math.max(0, issues.length - 20), issues: [] };
+    issues.slice(0, 20).forEach(function (issue) {
+      var item = { code: typeof issue.code === 'string' && /^[A-Z][A-Z0-9_]{0,90}$/i.test(issue.code) ? issue.code : 'APPROVAL_CHECK_UNAVAILABLE',
+        severity: ['WARNING', 'CRITICAL', 'UNKNOWN'].indexOf(issue.severity) >= 0 ? issue.severity : 'UNKNOWN' };
+      if (Number.isInteger(issue.count) && issue.count >= 0) item.count = issue.count;
+      if (p && Number.isInteger(issue.column) && issue.column >= 1 && issue.column <= p.columnCount) {
+        item.column = issue.column;
+        var fullHeader = String(p.headers[issue.column - 1]);
+        item.header = fullHeader.replace(/[^\s<>]+@[^\s<>]+/g, '[redacted email]').slice(0, 100);
+        var col = p.columns[issue.column - 1], rule = rules[issue.column - 1];
+        item.observedTypes = {};
+        ['blank', 'error', 'text', 'email', 'url', 'dateText', 'numericText', 'integer', 'number', 'boolean', 'date'].forEach(function (kind) {
+          if (col && col.counts && Number.isInteger(col.counts[kind]) && col.counts[kind] > 0) item.observedTypes[kind] = col.counts[kind];
+        });
+        if (rule && rule.header === fullHeader) {
+          item.approvedTypes = rule.types.slice(); item.allowBlank = rule.allowBlank; item.unique = rule.unique;
+        }
+        if (/FORMULA/.test(item.code) && col) {
+          item.formulaCount = col.formulaCount; item.formulaPatternCount = col.formulaPatterns.length;
+          item.formulaOverflow = col.formulaOverflow;
+        }
+      }
+      report.issues.push(item);
+    });
+    var brief = report.issues.slice(0, 5).map(function (i) {
+      return (i.column ? 'column ' + i.column + ' (' + i.header + '): ' : '') + i.code + (i.count === undefined ? '' : ' count=' + i.count);
+    }).join('; ');
+    // Logging is supplementary: a logging failure cannot permit approval.
+    try { console.log(JSON.stringify(report)); } catch (ignored) {}
+    fail('ML_APPROVAL_REQUIRES_VALID_CURRENT_DATA', report.status + ': ' + (brief || 'APPROVAL_CHECK_UNAVAILABLE') + '. See the execution log for aggregate findings.');
+  }
   function approve(assetId) {
     return locked(function () {
       var who = Session.getEffectiveUser().getEmail();
@@ -323,7 +358,7 @@ var MonitorScanEngine = (function () {
         var rules = MonitorScanControl.readApproval(a.id, candidate.revision, candidate.profile);
         var p = capture(a, rules), checked = MonitorScanProfile.compare({ profile: candidate.profile, rules: rules, approvedAt: candidate.discoveredAt, revision: candidate.revision }, p);
         // A changed candidate or failing rule cannot be blessed by an old review.
-        if (checked.status !== 'HEALTHY') fail('ML_APPROVAL_REQUIRES_VALID_CURRENT_DATA');
+        if (checked.status !== 'HEALTHY') rejectApproval(a, p, rules, checked);
         if (!p.rowCount) fail('ML_EMPTY_BASELINE_NOT_ALLOWED');
         var baseline = { profile: p, rules: rules, binding: candidate.binding, approvedAt: Date.now(), approvedBy: who, revision: Utilities.getUuid() };
         // Preserve an already notified incident until a real healthy scan sends recovery.
