@@ -1,5 +1,5 @@
-/** Monitor Lizard 0.3: control workbook and owner review. Source data is never written. */
-var MLSetup = (function () {
+/** MonitorScan 0.3: control workbook and owner review. Source data is never written. */
+var MonitorScanControl = (function () {
   'use strict';
   var MARKER = 'MONITOR LIZARD CONTROL v3', HEADER_ROW = 4, DATA_ROW = 5;
   var CONTROL_KEY = 'monitorLizard.v3.control', MAX_CONTROL_ROWS = 10000, HISTORY_LIMIT = 1000;
@@ -14,7 +14,7 @@ var MLSetup = (function () {
   var TYPES = ['any', 'text', 'email', 'url', 'dateText', 'numericText', 'integer', 'number', 'boolean', 'date'];
   var SETTINGS = ['emailEnabled', 'defaultRecipients', 'pollMinutes', 'remindHours', 'confirmScans', 'editTriggersEnabled'];
 
-  function fail(code) { var e = new Error('Monitor Lizard setup: ' + code); e.mlCode = code; throw e; }
+  function fail(code, hint) { var e = new Error('MonitorScan setup: ' + code + (hint ? '. ' + hint : '')); e.mlCode = code; throw e; }
   function empty(value) { return value === '' || value === null || value === undefined || (typeof value === 'string' && value.trim() === ''); }
   function str(value) { return empty(value) ? '' : String(value).trim(); }
   function safe(value) {
@@ -53,11 +53,26 @@ var MLSetup = (function () {
     return s;
   }
   function controlId() {
-    var configured = typeof MONITOR_LIZARD_BOOTSTRAP !== 'undefined' && MONITOR_LIZARD_BOOTSTRAP && MONITOR_LIZARD_BOOTSTRAP.controlSpreadsheetId;
-    if (!empty(configured) && configured !== 'CHANGE_ME') return spreadsheetId(configured);
-    var stored = PropertiesService.getScriptProperties().getProperty(CONTROL_KEY);
-    if (!stored) fail('CONTROL_WORKBOOK_REQUIRED');
-    return spreadsheetId(stored);
+    var properties = PropertiesService.getScriptProperties();
+    var stored = properties.getProperty(CONTROL_KEY);
+    function checkedTarget(value) {
+      var resolved = spreadsheetId(value);
+      if (stored && spreadsheetId(stored) !== resolved) fail('ML_CONTROL_WORKBOOK_CHANGE_REQUIRES_NEW_PROJECT', 'Reuse the initialized control workbook or create a new monitoring project; changing an ID does not migrate approved baselines.');
+      return resolved;
+    }
+    var explicit = properties.getProperty('MONITORSCAN_CONTROL_SPREADSHEET_ID');
+    if (explicit !== null && explicit !== undefined) {
+      var validated;
+      try { validated = spreadsheetId(explicit); }
+      catch (e) { fail('ML_CONTROL_ID_INVALID', 'In Project Settings > Script Properties, enter a native control spreadsheet ID or URL for MONITORSCAN_CONTROL_SPREADSHEET_ID.'); }
+      return checkedTarget(validated);
+    }
+    var configured = typeof MONITORSCAN_BOOTSTRAP !== 'undefined' && MONITORSCAN_BOOTSTRAP && MONITORSCAN_BOOTSTRAP.controlSpreadsheetId;
+    if (!empty(configured) && configured !== 'CHANGE_ME') return checkedTarget(configured);
+    if (stored) return spreadsheetId(stored);
+    var active = SpreadsheetApp.getActiveSpreadsheet();
+    if (active) return spreadsheetId(active.getId());
+    fail('ML_CONTROL_ID_REQUIRED', 'This project has no active spreadsheet. Set MONITORSCAN_CONTROL_SPREADSHEET_ID in Project Settings > Script Properties to the CONTROL spreadsheet ID or URL, then run MonitorScanSetup.');
   }
   function book() {
     try { return SpreadsheetApp.openById(controlId()); }
@@ -115,6 +130,8 @@ var MLSetup = (function () {
   }
   function create(id) {
     var resolved = id ? spreadsheetId(id) : controlId(), workbook;
+    var existingId = PropertiesService.getScriptProperties().getProperty(CONTROL_KEY);
+    if (existingId && spreadsheetId(existingId) !== resolved) fail('ML_CONTROL_WORKBOOK_CHANGE_REQUIRES_NEW_PROJECT', 'This project is already initialized for another control workbook. Reuse that workbook or create a new monitoring project. Changing an ID does not migrate approved baselines.');
     try { workbook = SpreadsheetApp.openById(resolved); } catch (e) { fail('CONTROL_WORKBOOK_UNAVAILABLE'); }
     Object.keys(HEADERS).forEach(function (name) {
       var existing = workbook.getSheetByName(name);

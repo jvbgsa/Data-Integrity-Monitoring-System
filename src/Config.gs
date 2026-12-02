@@ -1,30 +1,36 @@
-/** Monitor Lizard 0.3.0. Keep project-specific IDs in Google, not in GitHub. */
-var MONITOR_LIZARD_BOOTSTRAP = {
-  // Optional for a script bound to the CONTROL spreadsheet. Required standalone.
+/** MonitorScan 0.3.1. Keep project-specific IDs in Google, not in GitHub. */
+var MONITORSCAN_BOOTSTRAP = {
+  // Leave this placeholder in Git. Standalone: set Script Property
+  // MONITORSCAN_CONTROL_SPREADSHEET_ID to the control spreadsheet ID or URL.
+  // A project opened through the control sheet can discover its parent itself.
   controlSpreadsheetId: 'CHANGE_ME'
 };
 
-function monitorLizardSetup() { return MLMonitor.setup(); }
-function monitorLizardDiscover() { return MLMonitor.discover(); }
-function monitorLizardApprove() { return MLMonitor.approve(); }
-function monitorLizardScanNow() { return MLMonitor.scanNow(); }
-function monitorLizardTick() { return MLMonitor.tick(); }
-function monitorLizardEdited(e) { return MLMonitor.edited(e); }
-function monitorLizardInstall() { return MLMonitor.install(); }
-function monitorLizardDisable() { return MLMonitor.disable(); }
-function monitorLizardShowStatus() { return MLMonitor.showStatus(); }
+function MonitorScanSetup() { return MonitorScanEngine.setup(); }
+function MonitorScanDiscover() { return MonitorScanEngine.discover(); }
+function MonitorScanApprove() { return MonitorScanEngine.approve(); }
+function MonitorScanNow() { return MonitorScanEngine.scanNow(); }
+function MonitorScanTick() { return MonitorScanEngine.tick(); }
+function MonitorScanEdited(e) { return MonitorScanEngine.edited(e); }
+function MonitorScanInstall() { return MonitorScanEngine.install(); }
+function MonitorScanDisable() { return MonitorScanEngine.disable(); }
+function MonitorScanShowStatus() { return MonitorScanEngine.showStatus(); }
 
 /** This menu is available when the script is bound to the control spreadsheet. */
-function onOpen() {
-  SpreadsheetApp.getUi().createMenu('Monitor Lizard')
-    .addItem('Set up control sheets', 'monitorLizardSetup')
-    .addItem('Discover columns', 'monitorLizardDiscover')
-    .addItem('Approve reviewed baselines', 'monitorLizardApprove')
+function MonitorScanMenu() {
+  if (!SpreadsheetApp.getActiveSpreadsheet()) return;
+  SpreadsheetApp.getUi().createMenu('MonitorScan')
+    .addItem('Set up control sheets', 'MonitorScanSetup')
+    .addItem('Discover columns', 'MonitorScanDiscover')
+    .addItem('Approve reviewed baselines', 'MonitorScanApprove')
     .addSeparator()
-    .addItem('Scan now', 'monitorLizardScanNow')
-    .addItem('Show status', 'monitorLizardShowStatus')
+    .addItem('Scan now', 'MonitorScanNow')
+    .addItem('Show status', 'MonitorScanShowStatus')
     .addSeparator()
-    .addItem('Enable schedule', 'monitorLizardInstall')
-    .addItem('Disable schedule', 'monitorLizardDisable')
+    .addItem('Enable schedule', 'MonitorScanInstall')
+    .addItem('Disable schedule', 'MonitorScanDisable')
     .addToUi();
 }
+
+/** Google requires this reserved simple-trigger name. */
+function onOpen() { MonitorScanMenu(); }

@@ -1,5 +1,5 @@
 /** Whole-table profiling. Never returns record values or formula definitions. */
-var MLProfile = (function () {
+var MonitorScanProfile = (function () {
   'use strict';
   var TYPES = ['text','email','url','dateText','numericText','integer','number','boolean','date'];
   var CATEGORIES = ['blank','error'].concat(TYPES);
@@ -9,7 +9,7 @@ var MLProfile = (function () {
     numericMeanChangeFraction:0.50, numericMeanChangeAbsolute:1 };
   var COMPARABLE_POPULATION_FRACTION = 0.20;
 
-  function fail(code) { var e=new Error('Monitor Lizard: '+code); e.mlCode=code; throw e; }
+  function fail(code) { var e=new Error('MonitorScan: '+code); e.mlCode=code; throw e; }
   function blank(v) { return v===null || v===undefined || (typeof v==='string' && v.trim()===''); }
   function date(v) { return Object.prototype.toString.call(v)==='[object Date]' && Number.isFinite(v.getTime()); }
   function hash(v) {

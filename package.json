@@ -1,0 +1,11 @@
+{
+  "name": "monitor-scan-gas",
+  "version": "0.3.1",
+  "private": true,
+  "description": "Google Apps Script whole-table data monitoring with owner-approved baselines",
+  "scripts": {
+    "test": "node --test tests/*.test.cjs",
+    "check": "node scripts/check.cjs"
+  },
+  "engines": { "node": ">=22" }
+}

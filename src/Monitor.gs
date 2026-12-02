@@ -1,17 +1,19 @@
 /**
- * Monitor Lizard 0.3.0 -- standalone, read-only source monitoring.
+ * MonitorScan 0.3.1 -- standalone, read-only source monitoring.
  * Native Google services only. Source values/formulas never enter persisted state.
  * ML Store contains immutable aggregate snapshots; pointers publish last.
  */
-var MLMonitor = (function () {
+var MonitorScanEngine = (function () {
   'use strict';
   var PREFIX = 'monitorLizard.v3.';
-  var VERSION = '0.3.0';
+  var VERSION = '0.3.1';
   var STORE_HEADERS = ['Key', 'Revision', 'Part', 'Parts', 'Payload'];
-  var TICK = 'monitorLizardTick', EDIT = 'monitorLizardEdited';
+  var TICK = 'MonitorScanTick', EDIT = 'MonitorScanEdited';
+  // Saved legacy trigger IDs can be safely disabled after an in-place upgrade.
+  var LEGACY_HANDLERS = ['monitorLizardTick', 'monitorLizardEdited'];
   var PART_SIZE = 35000, MAX_PARTS = 100, BUDGET_MS = 240000;
 
-  function fail(code) { var e = new Error('Monitor Lizard: ' + code); e.mlCode = code; throw e; }
+  function fail(code) { var e = new Error('MonitorScan: ' + code); e.mlCode = code; throw e; }
   function safeCode(e) {
     var c = e && (e.mlCode || e.message);
     return typeof c === 'string' && /^ML_[A-Z0-9_]{1,90}$/.test(c) ? c : 'ML_OPERATION_FAILED';
@@ -41,7 +43,7 @@ var MLMonitor = (function () {
     return hash(JSON.stringify([a.spreadsheetId, a.sheet, a.headerRow, a.dataRow]));
   }
   function selectAssets(assetId) {
-    var all = MLSetup.assets();
+    var all = MonitorScanControl.assets();
     if (!all.length) fail('ML_NO_ENABLED_ASSETS');
     var selected = assetId ? all.filter(function (a) { return a.id === assetId; }) : all;
     if (!selected.length) fail('ML_ASSET_NOT_FOUND');
@@ -49,7 +51,7 @@ var MLMonitor = (function () {
   }
 
   function storeSheet() {
-    var s = MLSetup.book().getSheetByName('ML Store');
+    var s = MonitorScanControl.book().getSheetByName('ML Store');
     if (!s || JSON.stringify(s.getRange(4, 1, 1, 5).getValues()[0]) !== JSON.stringify(STORE_HEADERS)) fail('ML_STORE_UNAVAILABLE');
     return s;
   }
@@ -122,7 +124,7 @@ var MLMonitor = (function () {
   }
   function capture(a, rules) {
     var book = SpreadsheetApp.openById(a.spreadsheetId);
-    if (book.getId() === MLSetup.book().getId()) fail('ML_CONTROL_CANNOT_BE_SOURCE');
+    if (book.getId() === MonitorScanControl.book().getId()) fail('ML_CONTROL_CANNOT_BE_SOURCE');
     var sheet = book.getSheetByName(a.sheet);
     if (!sheet) fail('ML_SOURCE_TAB_MISSING');
     var width = sheet.getLastColumn(), last = sheet.getLastRow();
@@ -138,7 +140,7 @@ var MLMonitor = (function () {
     // Dimension/header changes during separate service reads are incomplete coverage.
     if (sheet.getLastRow() !== last || sheet.getLastColumn() !== width ||
         JSON.stringify(sheet.getRange(a.headerRow, 1, 1, width).getValues()[0].map(function (v) { return String(v === null ? '' : v).trim(); })) !== JSON.stringify(headers)) fail('ML_SOURCE_CHANGED_DURING_SCAN');
-    var p = MLProfile.profile({ headers: headers, rows: values, formulas: formulas, complete: true }, rules);
+    var p = MonitorScanProfile.profile({ headers: headers, rows: values, formulas: formulas, complete: true }, rules);
     var anchors = [], overflow = false;
     leading.forEach(function (row, r) { row.forEach(function (f, c) {
       if (!f) return;
@@ -166,9 +168,9 @@ var MLMonitor = (function () {
     if (!baseline) return { result: unavailable('ML_BASELINE_REQUIRED'), profile: null };
     if (baseline.binding !== binding(a)) return { result: unavailable('ML_ASSET_CONFIG_CHANGED'), profile: null };
     var p = capture(a, baseline.rules);
-    var r = MLProfile.compare(baseline, p);
+    var r = MonitorScanProfile.compare(baseline, p);
     var recent = load('healthy.' + a.id);
-    if (recent && recent.binding === baseline.binding && recent.baselineRevision === baseline.revision) r = combine(r, MLProfile.compare({ profile: recent.profile, rules: baseline.rules, approvedAt: baseline.approvedAt, revision: baseline.revision }, p));
+    if (recent && recent.binding === baseline.binding && recent.baselineRevision === baseline.revision) r = combine(r, MonitorScanProfile.compare({ profile: recent.profile, rules: baseline.rules, approvedAt: baseline.approvedAt, revision: baseline.revision }, p));
     if (a.refreshCell) {
       var now = Date.now(), stamp = p.refreshSuccessAt;
       if (!Number.isFinite(stamp) || stamp > now + 300000) r = combine(r, unavailable('ML_REFRESH_TIMESTAMP_INVALID'));
@@ -180,13 +182,13 @@ var MLMonitor = (function () {
     return hash(JSON.stringify([result.status, result.issues.map(function (i) { return [i.code, i.column || '', i.severity]; }).sort()]));
   }
   function recipients(a, settings) {
-    // MLSetup resolves default recipients when the asset override is blank.
+    // MonitorScanControl resolves default recipients when the asset override is blank.
     return Array.from(new Set([a.ownerEmail].concat(a.recipients || []).filter(Boolean)));
   }
   function send(a, settings, result, recovery, observation) {
     var to = recipients(a, settings);
     if (!to.length || MailApp.getRemainingDailyQuota() < to.length) fail('ML_EMAIL_QUOTA_OR_RECIPIENTS');
-    var lines = ['Monitor Lizard ' + VERSION, 'Asset: ' + a.id, 'Status: ' + result.status,
+    var lines = ['MonitorScan ' + VERSION, 'Asset: ' + a.id, 'Status: ' + result.status,
       'Checked: ' + new Date().toISOString(), 'Data tab: ' + a.sheet,
       'Source: https://docs.google.com/spreadsheets/d/' + a.spreadsheetId + '/edit', ''];
     if (recovery) lines.push('The current scan passed the approved checks. The previously reported incident has recovered.');
@@ -204,8 +206,8 @@ var MLMonitor = (function () {
       });
       if (result.issues.length > 30) lines.push('Additional findings: ' + (result.issues.length - 30));
     }
-    lines.push('', 'No source rows or cell values are included in this email.', 'Review: ' + MLSetup.book().getUrl());
-    MailApp.sendEmail({ to: to.join(','), subject: '[Monitor Lizard] ' + a.id + ' ' + (recovery ? 'RECOVERED' : result.status), body: lines.join('\n') });
+    lines.push('', 'No source rows or cell values are included in this email.', 'Review: ' + MonitorScanControl.book().getUrl());
+    MailApp.sendEmail({ to: to.join(','), subject: '[MonitorScan] ' + a.id + ' ' + (recovery ? 'RECOVERED' : result.status), body: lines.join('\n') });
   }
   function process(a, settings) {
     var started = Date.now(), pendingKey = PREFIX + 'dirty.' + a.spreadsheetId;
@@ -225,8 +227,8 @@ var MLMonitor = (function () {
       mailFailed: false };
     if (r.status === 'HEALTHY' && p) save('healthy.' + a.id, { binding: item.baseline.binding, baselineRevision: item.baseline.revision, profile: p });
     writeJson('state.' + a.id, state); // Pending delivery persists before email.
-    MLSetup.writeStatus(a.id, state);
-    if (old.signature !== sig) MLSetup.appendHistory(Object.assign({ assetId: a.id }, state));
+    MonitorScanControl.writeStatus(a.id, state);
+    if (old.signature !== sig) MonitorScanControl.appendHistory(Object.assign({ assetId: a.id }, state));
     // A spreadsheet can contain several registered tables. A dirty token is only
     // cleared by run() once every table in that spreadsheet has been scanned.
     state.dirtyObserved = dirtyBefore;
@@ -241,7 +243,7 @@ var MLMonitor = (function () {
         } catch (e) {
           state.mailFailed = true; state.code = 'ML_NOTIFICATION_FAILED';
           delete state.dirtyObserved; writeJson('state.' + a.id, state);
-          MLSetup.writeStatus(a.id, Object.assign({}, state, { status: 'UNKNOWN', complete: false }));
+          MonitorScanControl.writeStatus(a.id, Object.assign({}, state, { status: 'UNKNOWN', complete: false }));
           fail('ML_NOTIFICATION_FAILED');
         }
         var dirty = state.dirtyObserved; delete state.dirtyObserved;
@@ -253,7 +255,7 @@ var MLMonitor = (function () {
 
   function run(force) {
     return locked(function () {
-      var start = Date.now(), settings = MLSetup.settings(), assets = selectAssets();
+      var start = Date.now(), settings = MonitorScanControl.settings(), assets = selectAssets();
       writeJson('runner', { startedAt: start, status: 'RUNNING' });
       var outcomes = [], selected = Object.create(null), tokens = Object.create(null);
       assets.forEach(function (a) {
@@ -271,14 +273,14 @@ var MLMonitor = (function () {
         if (Date.now() - start >= BUDGET_MS) {
           var overdue = Object.assign({}, readJson('state.' + a.id, {}), { status: 'UNKNOWN', complete: false, deferred: true, lastAttemptAt: Date.now(), code: 'ML_RUN_BUDGET_EXCEEDED', issueCodes: ['ML_RUN_BUDGET_EXCEEDED'] });
           writeJson('state.' + a.id, overdue);
-          MLSetup.writeStatus(a.id, overdue); failed = true; continue;
+          MonitorScanControl.writeStatus(a.id, overdue); failed = true; continue;
         }
         try {
           var state = process(a, settings); delete state.dirtyObserved;
           outcomes.push({ asset: a.id, status: state.status, rows: state.rows, columns: state.columns });
         } catch (e) {
           failed = true;
-          MLSetup.writeStatus(a.id, { status: 'UNKNOWN', complete: false, checkedAt: Date.now(), code: safeCode(e) });
+          MonitorScanControl.writeStatus(a.id, { status: 'UNKNOWN', complete: false, checkedAt: Date.now(), code: safeCode(e) });
         }
       }
       // Clear only the token this pass observed and only if no table was skipped.
@@ -288,7 +290,7 @@ var MLMonitor = (function () {
       });
       writeJson('runner', { startedAt: start, completedAt: Date.now(), status: failed ? 'UNKNOWN' : 'COMPLETE', assetsScanned: outcomes.length });
       var schedule = scheduleState(assets, settings);
-      MLSetup.writeStatus('__monitor__', { status: failed || schedule !== 'INSTALLED' || !settings.emailEnabled ? 'UNKNOWN' : 'HEALTHY',
+      MonitorScanControl.writeStatus('__monitor__', { status: failed || schedule !== 'INSTALLED' || !settings.emailEnabled ? 'UNKNOWN' : 'HEALTHY',
         complete: !failed && schedule === 'INSTALLED' && settings.emailEnabled, checkedAt: Date.now(),
         code: failed ? 'ML_RUN_INCOMPLETE' : schedule !== 'INSTALLED' ? 'ML_SCHEDULE_NOT_VERIFIED' : !settings.emailEnabled ? 'ML_EMAIL_DISABLED' : 'ML_RUN_COMPLETE' });
       if (failed) fail('ML_RUN_INCOMPLETE');
@@ -296,24 +298,15 @@ var MLMonitor = (function () {
     });
   }
   function setup() {
-    var id = typeof MONITOR_LIZARD_BOOTSTRAP !== 'undefined' ? MONITOR_LIZARD_BOOTSTRAP.controlSpreadsheetId : '';
-    if (!id || id === 'CHANGE_ME') {
-      id = props().getProperty(PREFIX + 'control');
-      if (!id) {
-        var active = SpreadsheetApp.getActiveSpreadsheet();
-        if (!active) fail('ML_CONTROL_ID_REQUIRED');
-        id = active.getId();
-      }
-    }
-    return locked(function () { return MLSetup.create(id); });
+    return locked(function () { return MonitorScanControl.create(); });
   }
   function discover(assetId) {
     return locked(function () {
       return selectAssets(assetId).map(function (a) {
         var p = capture(a), revision = Utilities.getUuid();
         save('candidate.' + a.id, { profile: p, revision: revision, binding: binding(a), discoveredAt: Date.now() });
-        MLSetup.writeReview(a, p, revision);
-        MLSetup.writeStatus(a.id, { status: 'UNKNOWN', complete: false, checkedAt: Date.now(), rows: p.rowCount, columns: p.columnCount, code: 'ML_REVIEW_REQUIRED' });
+        MonitorScanControl.writeReview(a, p, revision);
+        MonitorScanControl.writeStatus(a.id, { status: 'UNKNOWN', complete: false, checkedAt: Date.now(), rows: p.rowCount, columns: p.columnCount, code: 'ML_REVIEW_REQUIRED' });
         return { asset: a.id, columns: p.columnCount, rows: p.rowCount, status: 'REVIEW_REQUIRED' };
       });
     });
@@ -327,8 +320,8 @@ var MLMonitor = (function () {
       return owned.map(function (a) {
         var candidate = load('candidate.' + a.id);
         if (!candidate || candidate.binding !== binding(a)) fail('ML_DISCOVER_FIRST');
-        var rules = MLSetup.readApproval(a.id, candidate.revision, candidate.profile);
-        var p = capture(a, rules), checked = MLProfile.compare({ profile: candidate.profile, rules: rules, approvedAt: candidate.discoveredAt, revision: candidate.revision }, p);
+        var rules = MonitorScanControl.readApproval(a.id, candidate.revision, candidate.profile);
+        var p = capture(a, rules), checked = MonitorScanProfile.compare({ profile: candidate.profile, rules: rules, approvedAt: candidate.discoveredAt, revision: candidate.revision }, p);
         // A changed candidate or failing rule cannot be blessed by an old review.
         if (checked.status !== 'HEALTHY') fail('ML_APPROVAL_REQUIRES_VALID_CURRENT_DATA');
         if (!p.rowCount) fail('ML_EMPTY_BASELINE_NOT_ALLOWED');
@@ -337,8 +330,8 @@ var MLMonitor = (function () {
         var old = readJson('state.' + a.id, {});
         writeJson('state.' + a.id, Object.assign({}, old, { checkedAt: 0, consecutive: 0 }));
         save('baseline.' + a.id, baseline);
-        MLSetup.appendHistory({ assetId: a.id, status: 'PENDING', issueCodes: ['ML_BASELINE_APPROVED'], checkedAt: Date.now(), rows: p.rowCount, columns: p.columnCount, revision: baseline.revision });
-        MLSetup.writeStatus(a.id, { status: 'UNKNOWN', complete: false, checkedAt: Date.now(), rows: p.rowCount, columns: p.columnCount, code: 'ML_BASELINE_APPROVED_SCAN_REQUIRED' });
+        MonitorScanControl.appendHistory({ assetId: a.id, status: 'PENDING', issueCodes: ['ML_BASELINE_APPROVED'], checkedAt: Date.now(), rows: p.rowCount, columns: p.columnCount, revision: baseline.revision });
+        MonitorScanControl.writeStatus(a.id, { status: 'UNKNOWN', complete: false, checkedAt: Date.now(), rows: p.rowCount, columns: p.columnCount, code: 'ML_BASELINE_APPROVED_SCAN_REQUIRED' });
         return { asset: a.id, status: 'APPROVED' };
       });
     });
@@ -355,18 +348,24 @@ var MLMonitor = (function () {
   function scheduleState(assets, settings) {
     var manifest = triggerManifest();
     if (!manifest) return 'NOT_INSTALLED';
-    try { ownedVisible(manifest, ScriptApp.getProjectTriggers()); } catch (e) { return 'UNKNOWN'; }
+    var visible;
+    try { visible = ownedVisible(manifest, ScriptApp.getProjectTriggers(), true); } catch (e) { return 'UNKNOWN'; }
+    if (visible.some(function (t) { return LEGACY_HANDLERS.indexOf(t.getHandlerFunction()) >= 0; })) return 'REINSTALL_REQUIRED';
     return manifest.signature === scheduleSignature(assets, settings) ? 'INSTALLED' : 'REINSTALL_REQUIRED';
   }
-  function ownedVisible(manifest, triggers) {
-    if (!manifest || !Array.isArray(manifest.ids)) fail('ML_TRIGGER_STATE_INVALID');
+  function ownedVisible(manifest, triggers, allowLegacy) {
+    if (!manifest || !Array.isArray(manifest.ids) || !manifest.ids.length ||
+        manifest.ids.some(function (id) { return typeof id !== 'string' || !id.trim(); }) ||
+        new Set(manifest.ids).size !== manifest.ids.length) fail('ML_TRIGGER_STATE_INVALID');
     var owned = triggers.filter(function (t) { return manifest.ids.indexOf(t.getUniqueId()) >= 0; });
-    if (owned.length !== manifest.ids.length || owned.some(function (t) { return [TICK, EDIT].indexOf(t.getHandlerFunction()) < 0; })) fail('ML_TRIGGER_OWNER_OR_STATE_MISMATCH');
+    var allowed = allowLegacy ? [TICK, EDIT].concat(LEGACY_HANDLERS) : [TICK, EDIT];
+    if (owned.length !== manifest.ids.length || owned.some(function (t) { return allowed.indexOf(t.getHandlerFunction()) < 0; })) fail('ML_TRIGGER_OWNER_OR_STATE_MISMATCH');
+    if (owned.filter(function (t) { return t.getHandlerFunction() === TICK || (allowLegacy && t.getHandlerFunction() === LEGACY_HANDLERS[0]); }).length !== 1) fail('ML_TRIGGER_STATE_INVALID');
     return owned;
   }
   function install() {
     return locked(function () {
-      var settings = MLSetup.settings(), assets = selectAssets();
+      var settings = MonitorScanControl.settings(), assets = selectAssets();
       if (!settings.emailEnabled) fail('ML_ENABLE_EMAIL_FIRST');
       assets.forEach(function (a) {
         var b = load('baseline.' + a.id);
@@ -377,11 +376,12 @@ var MLMonitor = (function () {
       var sig = scheduleSignature(assets, settings);
       var visible = ScriptApp.getProjectTriggers(), old = triggerManifest();
       if (old) {
-        ownedVisible(old, visible);
+        var oldTriggers = ownedVisible(old, visible, true);
+        if (oldTriggers.some(function (t) { return LEGACY_HANDLERS.indexOf(t.getHandlerFunction()) >= 0; })) fail('ML_DISABLE_LEGACY_SCHEDULE_FIRST');
         if (old.signature !== sig) fail('ML_DISABLE_BEFORE_REINSTALL');
         return { status: 'ALREADY_INSTALLED', triggerCount: old.ids.length };
       }
-      if (visible.some(function (t) { return [TICK, EDIT].indexOf(t.getHandlerFunction()) >= 0; })) fail('ML_UNREGISTERED_MONITOR_TRIGGER');
+      if (visible.some(function (t) { return [TICK, EDIT].concat(LEGACY_HANDLERS).indexOf(t.getHandlerFunction()) >= 0; })) fail('ML_UNREGISTERED_MONITOR_TRIGGER');
       var created = [];
       try {
         created.push(ScriptApp.newTrigger(TICK).timeBased().everyMinutes(5).create());
@@ -392,7 +392,7 @@ var MLMonitor = (function () {
         created.forEach(function (t) { try { ScriptApp.deleteTrigger(t); } catch (ignored) {} });
         fail('ML_TRIGGER_INSTALL_FAILED');
       }
-      MLSetup.writeStatus('__monitor__', { status: 'PENDING', complete: false, checkedAt: Date.now(), code: 'ML_SCHEDULE_INSTALLED_SCAN_REQUIRED' });
+      MonitorScanControl.writeStatus('__monitor__', { status: 'PENDING', complete: false, checkedAt: Date.now(), code: 'ML_SCHEDULE_INSTALLED_SCAN_REQUIRED' });
       return { status: 'INSTALLED', triggerCount: created.length };
     });
   }
@@ -400,19 +400,19 @@ var MLMonitor = (function () {
     return locked(function () {
       var manifest = triggerManifest();
       if (!manifest) return { status: 'NOT_INSTALLED' };
-      ownedVisible(manifest, ScriptApp.getProjectTriggers()).forEach(function (t) { ScriptApp.deleteTrigger(t); });
+      ownedVisible(manifest, ScriptApp.getProjectTriggers(), true).forEach(function (t) { ScriptApp.deleteTrigger(t); });
       props().deleteProperty(PREFIX + 'triggers');
-      MLSetup.writeStatus('__monitor__', { status: 'DISABLED', complete: false, checkedAt: Date.now(), code: 'ML_SCHEDULE_DISABLED' });
+      MonitorScanControl.writeStatus('__monitor__', { status: 'DISABLED', complete: false, checkedAt: Date.now(), code: 'ML_SCHEDULE_DISABLED' });
       return { status: 'DISABLED' };
     });
   }
   function showStatus() {
     return locked(function () {
-      var now = Date.now(), settings = MLSetup.settings(), assets = selectAssets();
+      var now = Date.now(), settings = MonitorScanControl.settings(), assets = selectAssets();
       var schedule = scheduleState(assets, settings);
       var runner = readJson('runner', null);
       var runnerCurrent = runner && runner.completedAt && now - runner.completedAt <= 15 * 60000 && runner.status === 'COMPLETE';
-      MLSetup.writeStatus('__monitor__', { checkedAt: now,
+      MonitorScanControl.writeStatus('__monitor__', { checkedAt: now,
         status: schedule === 'INSTALLED' && settings.emailEnabled && runnerCurrent ? 'HEALTHY' : 'UNKNOWN',
         complete: schedule === 'INSTALLED' && settings.emailEnabled && runnerCurrent,
         code: schedule !== 'INSTALLED' ? 'ML_SCHEDULE_NOT_VERIFIED' : !settings.emailEnabled ? 'ML_EMAIL_DISABLED' : !runnerCurrent ? 'ML_TIMER_OVERDUE_OR_FAILED' : 'ML_TIMER_VERIFIED' });
@@ -425,7 +425,7 @@ var MLMonitor = (function () {
         var baseline = load('baseline.' + a.id);
         if (!baseline || baseline.binding !== binding(a)) { record.status = 'UNKNOWN'; record.complete = false; record.code = 'ML_BASELINE_REQUIRED'; }
         else if (state.baselineRevision !== baseline.revision) { record.status = 'UNKNOWN'; record.complete = false; record.code = 'ML_BASELINE_APPROVED_SCAN_REQUIRED'; }
-        MLSetup.writeStatus(a.id, record);
+        MonitorScanControl.writeStatus(a.id, record);
         return { asset: a.id, status: record.status || 'UNKNOWN', checkedAt: state.checkedAt || null };
       });
       return { version: VERSION, schedule: schedule, emailEnabled: settings.emailEnabled, assets: records, runner: runner };
